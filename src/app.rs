@@ -57,6 +57,12 @@ pub enum MenuIcon {
     Help,
     Settings,
     Exit,
+    // Page context-menu actions
+    Copy,
+    Image,
+    Back,
+    Forward,
+    Reload,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,6 +195,7 @@ impl Tab {
                     margin: EdgeSizes::default(),
                 };
                 layout_box.layout(containing_block);
+                crate::layout::resolve_absolute_containing_blocks(&mut layout_box);
                 self.page_height = crate::layout::content_height(&layout_box);
                 self.display_list = Some(build_display_list(&layout_box));
                 self.last_layout_width = width;
@@ -242,10 +249,17 @@ pub struct BrowserApp {
     pub selected_node_info: Option<SelectedNodeInfo>,
     pub zoom_level: f32,
     pub show_menu_popup: bool,
+    pub show_google_setup: bool,
+    google_key_input: String,
+    google_cx_input: String,
+    /// (saved_ok, message) for the Google setup panel.
+    google_setup_message: Option<(bool, String)>,
 
     image_textures: std::collections::HashMap<String, egui::TextureHandle>,
     image_tx: std::sync::mpsc::Sender<(String, egui::ColorImage)>,
     image_rx: std::sync::mpsc::Receiver<(String, egui::ColorImage)>,
+    /// Held so worker threads can ask egui for the frame that reads their reply.
+    repaint_ctx: Option<egui::Context>,
     loading_images: std::collections::HashSet<String>,
 
     search_suggestions: Vec<String>,
@@ -256,7 +270,22 @@ pub struct BrowserApp {
     show_center_suggestions: bool,
     omnibox_focus_requested: bool,
     pending_scroll: Option<ScrollIntent>,
+    /// Right-click state for the page viewport: where the menu was opened and
+    /// what it found under the cursor. `None` means no menu is open.
+    pub page_context_menu: Option<PageContextMenu>,
+    /// Screen rect of the page canvas as painted this frame, for dismissing
+    /// the context menu on presses outside it.
+    page_area_rect: Option<egui::Rect>,
     closed_tab_stack: Vec<String>,
+}
+
+/// What a right-click on the page found under the cursor, plus where the
+/// context menu should appear (screen coordinates).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageContextMenu {
+    pub pos: egui::Pos2,
+    pub href: Option<String>,
+    pub image_src: Option<String>,
 }
 
 /// Page-scroll request raised by a keyboard shortcut and consumed by the page
@@ -359,9 +388,14 @@ impl BrowserApp {
             selected_node_info: None,
             zoom_level: 1.0,
             show_menu_popup: false,
+            show_google_setup: false,
+            google_key_input: String::new(),
+            google_cx_input: String::new(),
+            google_setup_message: None,
             image_textures: std::collections::HashMap::new(),
             image_tx: img_tx,
             image_rx: img_rx,
+            repaint_ctx: None,
             loading_images: std::collections::HashSet::new(),
             search_suggestions: Vec::new(),
             suggest_query: String::new(),
@@ -371,6 +405,8 @@ impl BrowserApp {
             show_center_suggestions: false,
             omnibox_focus_requested: false,
             pending_scroll: None,
+            page_context_menu: None,
+            page_area_rect: None,
             closed_tab_stack: Vec::new(),
         };
 
@@ -416,6 +452,7 @@ impl BrowserApp {
     }
 
     pub fn open_new_tab(&mut self, url: String) {
+        self.page_context_menu = None;
         let tab_id = self.next_tab_id;
         self.next_tab_id += 1;
         let tab = Tab::new(tab_id, url.clone());
@@ -451,6 +488,7 @@ impl BrowserApp {
     }
 
     pub fn navigate_active_tab(&mut self, target_url: &str) {
+        self.page_context_menu = None;
         let normalized = normalize_url(target_url);
         if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
             let is_newtab = normalized == "about:newtab" || normalized == "about:welcome" || normalized == "about:home";
@@ -480,6 +518,7 @@ impl BrowserApp {
     }
 
     pub fn go_back(&mut self) {
+        self.page_context_menu = None;
         if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
             if tab.can_go_back() {
                 tab.history_index -= 1;
@@ -498,6 +537,7 @@ impl BrowserApp {
     }
 
     pub fn go_forward(&mut self) {
+        self.page_context_menu = None;
         if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
             if tab.can_go_forward() {
                 tab.history_index += 1;
@@ -516,6 +556,7 @@ impl BrowserApp {
     }
 
     pub fn reload(&mut self) {
+        self.page_context_menu = None;
         if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
             if !tab.is_new_tab() {
                 tab.is_loading = true;
@@ -530,6 +571,7 @@ impl BrowserApp {
         if idx >= self.tabs.len() {
             return;
         }
+        self.page_context_menu = None;
         self.active_tab_idx = idx;
         if let Some(tab) = self.tabs.get(idx) {
             self.address_input = if tab.is_new_tab() { String::new() } else { tab.url.clone() };
@@ -653,6 +695,35 @@ impl BrowserApp {
                                     message: format!("Navigated to {}", res.url),
                                 });
 
+                                // Whatever the page's own scripts said is a
+                                // console entry, the same way it is in Chrome.
+                                let js_time = format_current_time();
+                                for (level, text) in &res.js.console {
+                                    let parsed = match level.as_str() {
+                                        "error" => ConsoleLogLevel::Error,
+                                        "warn" | "notice" => ConsoleLogLevel::Warn,
+                                        _ => ConsoleLogLevel::Info,
+                                    };
+                                    let id = tab.console_entries.len() + 1;
+                                    tab.console_entries.push(ConsoleEntry {
+                                        id,
+                                        timestamp: js_time.clone(),
+                                        level: parsed,
+                                        source: "JavaScript".to_string(),
+                                        message: text.clone(),
+                                    });
+                                }
+                                for note in &res.js.notes {
+                                    let id = tab.console_entries.len() + 1;
+                                    tab.console_entries.push(ConsoleEntry {
+                                        id,
+                                        timestamp: js_time.clone(),
+                                        level: ConsoleLogLevel::Warn,
+                                        source: "JavaScript".to_string(),
+                                        message: note.clone(),
+                                    });
+                                }
+
                                 tab.url = res.url.clone();
                                 tab.title = preview_chars(&res.title, 24);
                                 tab.raw_html = res.html;
@@ -713,8 +784,12 @@ impl BrowserApp {
         if q != self.suggest_query {
             self.suggest_query = q.clone();
             let tx = self.suggest_tx.clone();
+            let suggest_waker = self.repaint_ctx.clone();
             std::thread::spawn(move || {
                 fetch_search_suggestions(&q, tx);
+                if let Some(c) = suggest_waker {
+                    c.request_repaint();
+                }
             });
         }
     }
@@ -793,6 +868,50 @@ impl BrowserApp {
     }
 }
 
+/// One blocking client for every sub-resource. Building a `blocking::Client`
+/// starts a runtime, so the old per-image builder gave a page with a hundred
+/// illustrations a hundred runtimes at once, which is both the RAM the user
+/// asked to protect and a stall that reads as a frozen window.
+fn subresource_client() -> &'static reqwest::blocking::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        crate::network::chromium_client_builder()
+            .timeout(std::time::Duration::from_secs(6))
+            .gzip(true)
+            .brotli(true)
+            .build()
+            .expect("a client with only a timeout and UA set cannot fail to build")
+    })
+}
+
+/// How many image downloads may be in flight at once. The rest are picked up
+/// on a later frame: every finished download, successful or not, asks for a
+/// repaint, so a capped queue always drains.
+const MAX_INFLIGHT_IMAGES: usize = 8;
+static IMAGE_INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counting is done by a guard rather than by the fetch itself, because a
+/// download that 404s still has to give its slot back.
+struct ImageSlot;
+impl ImageSlot {
+    fn claim() -> Option<ImageSlot> {
+        if IMAGE_INFLIGHT
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            >= MAX_INFLIGHT_IMAGES
+        {
+            IMAGE_INFLIGHT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            None
+        } else {
+            Some(ImageSlot)
+        }
+    }
+}
+impl Drop for ImageSlot {
+    fn drop(&mut self) {
+        IMAGE_INFLIGHT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 fn fetch_and_decode_image(key: &str, fetch_url: &str, tx: std::sync::mpsc::Sender<(String, egui::ColorImage)>) {
     if fetch_url.starts_with("data:image/") {
         if let Some(comma_pos) = fetch_url.find(',') {
@@ -816,19 +935,13 @@ fn fetch_and_decode_image(key: &str, fetch_url: &str, tx: std::sync::mpsc::Sende
     };
 
     if url_to_fetch.starts_with("http://") || url_to_fetch.starts_with("https://") {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(6))
-            .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-            .build();
-        if let Ok(c) = client {
-            if let Ok(resp) = c.get(&url_to_fetch).send() {
-                if let Ok(bytes) = resp.bytes() {
-                    if let Ok(dyn_img) = image::load_from_memory(&bytes) {
-                        let rgba = dyn_img.to_rgba8();
-                        let size = [rgba.width() as usize, rgba.height() as usize];
-                        let color_img = egui::ColorImage::from_rgba_unmultiplied(size, &rgba.into_raw());
-                        let _ = tx.send((key.to_string(), color_img));
-                    }
+        if let Ok(resp) = subresource_client().get(&url_to_fetch).send() {
+            if let Ok(bytes) = resp.bytes() {
+                if let Ok(dyn_img) = image::load_from_memory(&bytes) {
+                    let rgba = dyn_img.to_rgba8();
+                    let size = [rgba.width() as usize, rgba.height() as usize];
+                    let color_img = egui::ColorImage::from_rgba_unmultiplied(size, &rgba.into_raw());
+                    let _ = tx.send((key.to_string(), color_img));
                 }
             }
         }
@@ -874,13 +987,13 @@ fn fetch_search_suggestions(query: &str, tx: std::sync::mpsc::Sender<(String, Ve
         "https://suggestqueries.google.com/complete/search?client=firefox&q={}",
         encoded
     );
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_millis(1500))
-        .build();
-
     let mut suggestions = Vec::new();
-    if let Ok(c) = client {
-        if let Ok(resp) = c.get(&url).send() {
+    {
+        let resp = subresource_client()
+            .get(&url)
+            .timeout(std::time::Duration::from_millis(1500))
+            .send();
+        if let Ok(resp) = resp {
             if let Ok(text) = resp.text() {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
                     if let Some(arr) = val.get(1).and_then(|v| v.as_array()) {
@@ -963,6 +1076,15 @@ impl eframe::App for BrowserApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.repaint_ctx.is_none() {
+            self.repaint_ctx = Some(ctx.clone());
+            self.network.set_repaint_context(ctx.clone());
+        }
+        // A tab that is still waiting for bytes must not depend on somebody else
+        // happening to request a frame: keep the loop ticking until it settles.
+        if self.tabs.iter().any(|t| t.is_loading) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
         self.check_network_responses();
 
         // Drain incoming decoded images
@@ -982,6 +1104,7 @@ impl eframe::App for BrowserApp {
         }
 
         // Look for unrendered images in active tab's display list and trigger downloads
+        let repaint_waker = self.repaint_ctx.clone();
         if let Some(tab) = self.tabs.get(self.active_tab_idx) {
             let tab_url = tab.url.clone();
             if let Some(ref dl) = tab.display_list {
@@ -991,12 +1114,21 @@ impl eframe::App for BrowserApp {
                             && !self.image_textures.contains_key(src)
                             && !self.loading_images.contains(src)
                         {
+                            // Every slot is busy, so at least one download is
+                            // still running, and its completion repaints and
+                            // picks the rest of this list up on the next pass.
+                            let Some(_slot) = ImageSlot::claim() else { break };
                             self.loading_images.insert(src.clone());
                             let src_c = src.clone();
                             let fetch_url = resolve_relative_url(&tab_url, &src_c);
                             let tx = self.image_tx.clone();
+                            let image_waker = repaint_waker.clone();
                             std::thread::spawn(move || {
                                 fetch_and_decode_image(&src_c, &fetch_url, tx);
+                                drop(_slot);
+                                if let Some(c) = image_waker {
+                                    c.request_repaint();
+                                }
                             });
                         }
                     }
@@ -1033,6 +1165,7 @@ impl eframe::App for BrowserApp {
         }
 
         self.handle_chrome_shortcuts(ctx);
+        self.render_google_setup_panel(ctx);
 
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let window_radius = if is_maximized { 0 } else { 10 };
@@ -1654,6 +1787,11 @@ impl BrowserApp {
         let page_height = current_tab.page_height * self.zoom_level + 80.0;
         let mut clicked_href = None;
         let mut new_hovered_link = None;
+        // Set when the user right-clicks the page this frame; a left click
+        // anywhere on the page instead dismisses an already open menu.
+        let mut context_menu_hit: Option<PageContextMenu> = None;
+        let mut left_click_on_page = false;
+        let mut page_area_rect: Option<egui::Rect> = None;
 
         let scroll_delta = self.pending_scroll.take().map(|intent| {
             let viewport_h = available_size.y.max(100.0);
@@ -1740,16 +1878,161 @@ impl BrowserApp {
                             }
                         }
                     }
+
+                    if response.secondary_clicked() {
+                        let screen_pos = response
+                            .interact_pointer_pos()
+                            .unwrap_or(response.rect.center());
+                        let (href, image_src) = hit_test_display_list(
+                            display_list,
+                            screen_pos,
+                            offset,
+                            fixed_offset,
+                            self.zoom_level,
+                        );
+                        context_menu_hit = Some(PageContextMenu {
+                            pos: screen_pos,
+                            href,
+                            image_src,
+                        });
+                    } else if response.clicked() {
+                        left_click_on_page = true;
+                    }
+
+                    page_area_rect = Some(response.rect);
                 }
             });
         let _ = scroll_output;
 
         self.hovered_link = new_hovered_link;
+        self.page_area_rect = page_area_rect;
+
+        if let Some(menu) = context_menu_hit {
+            self.page_context_menu = Some(menu);
+        } else if left_click_on_page {
+            self.page_context_menu = None;
+        }
 
         if let Some(href) = clicked_href {
             let base_url = current_tab.url.clone();
             let resolved = resolve_relative_url(&base_url, &href);
             self.navigate_active_tab(&resolved);
+        }
+
+        self.render_page_context_menu(ctx);
+    }
+
+    /// The page viewport's right-click menu: what was found under the cursor
+    /// (a link address, an image) on top, page navigation below. Dismissed by
+    /// Escape, a left click on the page, or a press outside the menu.
+    /// URL of the visible tab, the base relative link and image addresses in
+    /// the context menu resolve against.
+    fn current_tab_url(&self) -> String {
+        self.tabs
+            .get(self.active_tab_idx)
+            .map(|t| t.url.clone())
+            .unwrap_or_else(|| "about:blank".to_string())
+    }
+
+    /// Whether the point sits on the page canvas painted this frame.
+    fn page_area_contains(&self, pos: egui::Pos2) -> bool {
+        self.page_area_rect.is_some_and(|r| r.contains(pos))
+    }
+
+    /// The page viewport's right-click menu: what was found under the cursor
+    /// (a link address, an image) on top, page navigation below. Dismissed by
+    /// Escape, a left click on the page, or a press outside the menu.
+    fn render_page_context_menu(&mut self, ctx: &egui::Context) {
+        let Some(menu) = self.page_context_menu.clone() else {
+            return;
+        };
+        let menu_width = 250.0;
+        // Keep the window on screen even when the click was near an edge.
+        let screen = ctx.screen_rect();
+        let pos = Pos2::new(
+            menu.pos.x.min(screen.right() - menu_width - 12.0).max(screen.left() + 8.0),
+            menu.pos.y.min(screen.bottom() - 260.0).max(screen.top() + 8.0),
+        );
+        let window_resp = egui::Window::new("page_context_menu")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size(Vec2::new(menu_width, 0.0))
+            .fixed_pos(pos)
+            .frame(
+                Frame::NONE
+                    .fill(Color32::from_rgb(41, 42, 45))
+                    .corner_radius(CornerRadius::same(8))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(60, 64, 67)))
+                    .shadow(egui::Shadow {
+                        offset: [0, 4],
+                        blur: 16,
+                        spread: 0,
+                        color: Color32::from_black_alpha(160),
+                    })
+                    .inner_margin(Margin::symmetric(4, 6)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(menu_width - 8.0);
+
+                if let Some(href) = &menu.href {
+                    if render_menu_item(ui, MenuIcon::NewTab, "Open link in new tab", None).clicked() {
+                        let resolved = resolve_relative_url(&self.current_tab_url(), href);
+                        self.open_new_tab(resolved);
+                        self.page_context_menu = None;
+                    }
+                    if render_menu_item(ui, MenuIcon::Copy, "Copy link address", None).clicked() {
+                        let resolved = resolve_relative_url(&self.current_tab_url(), href);
+                        ctx.copy_text(resolved);
+                        self.page_context_menu = None;
+                    }
+                    render_menu_divider(ui);
+                }
+
+                if let Some(src) = &menu.image_src {
+                    if render_menu_item(ui, MenuIcon::Image, "Open image in new tab", None).clicked() {
+                        let resolved = resolve_relative_url(&self.current_tab_url(), src);
+                        self.open_new_tab(resolved);
+                        self.page_context_menu = None;
+                    }
+                    if render_menu_item(ui, MenuIcon::Copy, "Copy image address", None).clicked() {
+                        let resolved = resolve_relative_url(&self.current_tab_url(), src);
+                        ctx.copy_text(resolved);
+                        self.page_context_menu = None;
+                    }
+                    render_menu_divider(ui);
+                }
+
+                if render_menu_item(ui, MenuIcon::Back, "Back", None).clicked() {
+                    self.go_back();
+                    self.page_context_menu = None;
+                }
+                if render_menu_item(ui, MenuIcon::Forward, "Forward", None).clicked() {
+                    self.go_forward();
+                    self.page_context_menu = None;
+                }
+                if render_menu_item(ui, MenuIcon::Reload, "Reload", None).clicked() {
+                    self.reload();
+                    self.page_context_menu = None;
+                }
+            });
+
+        // Dismissal logic: Escape, or a press outside the menu. A right press
+        // inside the page area opens (or moves) the menu instead of dismissing
+        // it, and the page viewport has already updated the hit for this frame.
+        if let Some(inner) = window_resp {
+            let menu_rect = inner.response.rect;
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.page_context_menu = None;
+            } else if ctx.input(|i| i.pointer.any_pressed()) {
+                if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+                    let secondary_on_page =
+                        ctx.input(|i| i.pointer.secondary_pressed()) && self.page_area_contains(p);
+                    if !menu_rect.contains(p) && !secondary_on_page {
+                        self.page_context_menu = None;
+                    }
+                }
+            }
         }
     }
 
@@ -1881,6 +2164,10 @@ impl BrowserApp {
                             self.navigate_active_tab("about:credits");
                             self.show_menu_popup = false;
                         }
+                        if render_menu_item(ui, MenuIcon::Settings, "Google web results\u{2026}", None).clicked() {
+                            self.open_google_setup();
+                            self.show_menu_popup = false;
+                        }
                         if render_menu_item(ui, MenuIcon::Settings, "Settings", None).clicked() {
                             self.navigate_active_tab("about:settings");
                             self.show_menu_popup = false;
@@ -1912,6 +2199,157 @@ impl BrowserApp {
     // ==========================================
 
     /// Renders the complete native Chrome DevTools panel supporting 6 tabs and docking
+    /// Open the panel that asks Google for its own web results. Only whether a
+    /// key is saved gets reported back, never the secret itself.
+    pub fn open_google_setup(&mut self) {
+        let (has_key, has_cx) = crate::network::google_config_saved();
+        if has_key || has_cx {
+            self.google_setup_message =
+                Some((true, "A key is already saved. Type over a field to replace it.".to_string()));
+        }
+        self.show_google_setup = true;
+    }
+
+    /// The page on screen right now was written before the credentials existed
+    /// — Google's refusal, or a fallback engine's answer. Keeping it visible
+    /// after saving would make the panel's own promise false, so the caller
+    /// reloads when this says the visible tab is one of those pages.
+    pub fn visible_page_should_redraw_after_credentials(&self) -> bool {
+        let Some(tab) = self.tabs.get(self.active_tab_idx) else {
+            return false;
+        };
+        crate::network::is_search_results_url(&tab.url)
+    }
+
+    /// The line the panel shows under its fields: success flag plus text.
+    pub fn google_setup_status(&self) -> Option<(bool, String)> {
+        self.google_setup_message.clone()
+    }
+
+    /// Returns whether the visible page asked for exactly these credentials.
+    pub fn store_google_credentials(&mut self, key: &str, engine: &str) -> Result<bool, String> {
+        match crate::network::save_google_config(key, engine) {
+            Ok(path) => {
+                self.google_key_input.clear();
+                self.google_cx_input.clear();
+                self.google_setup_message =
+                    Some((true, format!("Saved to {path}. Searches use it now.")));
+                Ok(self.visible_page_should_redraw_after_credentials())
+            }
+            Err(e) => {
+                self.google_setup_message = Some((false, e));
+                Ok(false)
+            }
+        }
+    }
+
+    pub fn forget_google_credentials(&mut self) -> Result<bool, String> {
+        match crate::network::clear_google_config() {
+            Ok(()) => {
+                self.google_setup_message = Some((
+                    true,
+                    "Removed. Google searches use Google's free surfaces again.".to_string(),
+                ));
+                Ok(self.visible_page_should_redraw_after_credentials())
+            }
+            Err(e) => {
+                self.google_setup_message = Some((false, e));
+                Ok(false)
+            }
+        }
+    }
+
+    fn render_google_setup_panel(&mut self, ctx: &egui::Context) {
+        if !self.show_google_setup {
+            return;
+        }
+        let mut dismiss = false;
+        egui::Window::new("aether_google_setup")
+            .title_bar(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(
+                Frame::NONE
+                    .fill(Color32::from_rgb(43, 45, 48))
+                    .corner_radius(12.0)
+                    .inner_margin(egui::Margin::same(20))
+                    .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(60, 63, 65))),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(430.0);
+                ui.label(egui::RichText::new("Google's own web results").strong().size(16.0));
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(
+                    "Google now builds every results page in JavaScript and answers a browser that \
+                     cannot run it with \u{201c}enable JavaScript\u{201d}. Its Custom Search JSON API \
+                     returns the same results to a plain request and is free for 100 queries a day. \
+                     Paste both values and Aether serves Google's own web results under the google.com \
+                     address you searched, instead of another engine's index.",
+                )
+                .size(12.5));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label("API key");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.google_key_input)
+                            .password(true)
+                            .hint_text("AIza\u{2026}")
+                            .desired_width(270.0),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Engine ID");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.google_cx_input)
+                            .hint_text("0123456789abcdefghi:abcd1234")
+                            .desired_width(270.0),
+                    );
+                });
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        let key = self.google_key_input.clone();
+                        let engine = self.google_cx_input.clone();
+                        if matches!(self.store_google_credentials(&key, &engine), Ok(true)) {
+                            self.reload();
+                        }
+                    }
+                    if ui.button("Forget").clicked() {
+                        if matches!(self.forget_google_credentials(), Ok(true)) {
+                            self.reload();
+                        }
+                    }
+                    if ui.button("Open the console").clicked() {
+                        self.navigate_active_tab(
+                            "https://console.cloud.google.com/apis/library/customsearch.googleapis.com",
+                        );
+                        dismiss = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        dismiss = true;
+                    }
+                });
+                if let Some((ok, text)) = &self.google_setup_message {
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(text)
+                            .size(12.0)
+                            .color(if *ok {
+                                Color32::from_rgb(129, 201, 149)
+                            } else {
+                                Color32::from_rgb(234, 128, 123)
+                            }),
+                    );
+                }
+            });
+        if dismiss || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.show_google_setup = false;
+            self.google_key_input.clear();
+            self.google_cx_input.clear();
+            self.google_setup_message = None;
+        }
+    }
     fn render_devtools(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
 
@@ -2719,6 +3157,37 @@ fn draw_menu_icon(painter: &egui::Painter, icon: MenuIcon, center: Pos2, color: 
             painter.line_segment([Pos2::new(center.x + 3.0, center.y - 2.0), Pos2::new(center.x + 5.0, center.y)], s);
             painter.line_segment([Pos2::new(center.x + 3.0, center.y + 2.0), Pos2::new(center.x + 5.0, center.y)], s);
         }
+        MenuIcon::Copy => {
+            let front = EguiRect::from_center_size(Pos2::new(center.x + 1.0, center.y + 1.0), Vec2::new(8.0, 9.0));
+            let back = EguiRect::from_center_size(Pos2::new(center.x - 2.0, center.y - 2.0), Vec2::new(8.0, 9.0));
+            painter.rect_filled(back, 1.0_f32, Color32::from_rgb(41, 42, 45));
+            painter.rect_stroke(back, 1.0_f32, s, StrokeKind::Inside);
+            painter.rect_stroke(front, 1.0_f32, s, StrokeKind::Inside);
+        }
+        MenuIcon::Image => {
+            let frame = EguiRect::from_center_size(center, Vec2::new(12.0, 10.0));
+            painter.rect_stroke(frame, 1.5_f32, s, StrokeKind::Inside);
+            painter.circle_filled(Pos2::new(center.x - 2.5, center.y - 2.0), 1.2, color);
+            painter.line_segment([Pos2::new(center.x - 4.5, center.y + 3.5), Pos2::new(center.x - 1.0, center.y)], s);
+            painter.line_segment([Pos2::new(center.x - 1.0, center.y), Pos2::new(center.x + 2.0, center.y + 3.5)], s);
+            painter.line_segment([Pos2::new(center.x + 1.0, center.y + 1.5), Pos2::new(center.x + 3.0, center.y + 3.5)], s);
+        }
+        MenuIcon::Back => {
+            painter.line_segment([Pos2::new(center.x + 5.0, center.y), Pos2::new(center.x - 5.0, center.y)], s);
+            painter.line_segment([Pos2::new(center.x - 5.0, center.y), Pos2::new(center.x - 1.5, center.y - 3.5)], s);
+            painter.line_segment([Pos2::new(center.x - 5.0, center.y), Pos2::new(center.x - 1.5, center.y + 3.5)], s);
+        }
+        MenuIcon::Forward => {
+            painter.line_segment([Pos2::new(center.x - 5.0, center.y), Pos2::new(center.x + 5.0, center.y)], s);
+            painter.line_segment([Pos2::new(center.x + 5.0, center.y), Pos2::new(center.x + 1.5, center.y - 3.5)], s);
+            painter.line_segment([Pos2::new(center.x + 5.0, center.y), Pos2::new(center.x + 1.5, center.y + 3.5)], s);
+        }
+        MenuIcon::Reload => {
+            painter.circle_stroke(center, 4.5, s);
+            let head = Pos2::new(center.x + 4.5, center.y - 4.5);
+            painter.line_segment([head, Pos2::new(center.x + 0.5, center.y - 4.5)], s);
+            painter.line_segment([head, Pos2::new(center.x + 4.5, center.y - 0.5)], s);
+        }
     }
 }
 
@@ -2832,6 +3301,48 @@ fn render_menu_divider(ui: &mut egui::Ui) {
         Stroke::new(1.0_f32, Color32::from_rgb(60, 64, 67)),
     );
     ui.add_space(2.0);
+}
+
+/// Finds what a click on the page canvas landed on: a link first (a link
+/// wrapped around an image counts as a link), then an image. Returns
+/// `(href, image_src)`; both are unopened page-relative addresses.
+pub fn hit_test_display_list(
+    list: &crate::render::DisplayList,
+    screen_pos: egui::Pos2,
+    offset: egui::Vec2,
+    fixed_offset: egui::Vec2,
+    zoom: f32,
+) -> (Option<String>, Option<String>) {
+    let page_point = |document_offset: egui::Vec2| {
+        egui::Vec2::new(
+            (screen_pos.x - document_offset.x) / zoom,
+            (screen_pos.y - document_offset.y) / zoom,
+        )
+    };
+
+    for link in &list.links {
+        let link_offset = if link.fixed { fixed_offset } else { offset };
+        if link.rect.contains(page_point(link_offset).x, page_point(link_offset).y) {
+            return (Some(link.href.clone()), None);
+        }
+    }
+
+    // `fixed` items are painted in viewport coordinates, everything else in
+    // document coordinates — same split the painter uses.
+    for (item, item_offset) in list
+        .fixed
+        .iter()
+        .map(|item| (item, fixed_offset))
+        .chain(list.items.iter().map(|item| (item, offset)))
+    {
+        if let crate::render::DisplayItem::Image { rect, src, .. } = item
+            && rect.contains(page_point(item_offset).x, page_point(item_offset).y)
+        {
+            return (None, Some(src.clone()));
+        }
+    }
+
+    (None, None)
 }
 
 fn render_zoom_row(
