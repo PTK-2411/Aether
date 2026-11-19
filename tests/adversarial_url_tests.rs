@@ -320,6 +320,18 @@ fn test_network_manager_search_fetch() {
                 assert!(page.html.contains("needs JavaScript"));
                 return;
             }
+            if page.url.starts_with("https://www.google.com/search?q=") {
+                // A Google address is answered by Google or not at all. Google's
+                // own surfaces link back to google.com and news.google.com, so
+                // the organic-link count cannot apply here; what must hold is
+                // that no other engine's index is passed off as Google's.
+                assert!(
+                    !page.html.to_ascii_lowercase().contains("brave"),
+                    "google results must not borrow another engine, got {}",
+                    page.html
+                );
+                return;
+            }
             assert!(
                 page.url.starts_with("https://www.google.com/search?q=")
                     || page.url.contains("bing.com/search")

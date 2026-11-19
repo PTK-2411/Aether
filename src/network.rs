@@ -1,7 +1,139 @@
 use std::net::Ipv4Addr;
+use eframe::egui;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
 use url::Url;
+
+/// The web introduces itself to servers as one of a few known engines, and a
+/// site's bot filter, CDN or paywall reads those few header strings to decide
+/// whether the request is worth serving: an unknown brand gets a challenge
+/// page or an empty shell. Every client that speaks for a web page borrows the
+/// identity below, and the JS layer (`navigator.userAgent`, `.userAgentData`)
+/// is spliced from the same constants, so a script check and a header check
+/// can never disagree. `plain_reader_client` is the deliberate exception: the
+/// plain-HTML endpoints Aether's search falls back to are built for honest
+/// readers, and Google rejects a claimed Chrome that arrives with a Rust TLS
+/// fingerprint.
+/// The Chromium major version the whole identity claims.
+pub const CHROME_VERSION: &str = "151";
+/// Full User-Agent string, written the way Chrome on *this* operating system
+/// writes it. The frozen parts are Chrome's own freezes: Windows 11 still
+/// reports `NT 10.0`, macOS still reports `10_15_7` even on Apple silicon, and
+/// Linux reports `X11; Linux x86_64` under Wayland too — copying those freezes
+/// is what keeps the string consistent with the machine it runs on.
+pub fn chrome_ua() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36",
+        "macos" => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36",
+        _ => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36",
+    }
+}
+/// What `navigator.appVersion` reads: the UA minus its `Mozilla/5.0 (` head.
+pub fn chrome_app_version() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36",
+        "macos" => "5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36",
+        _ => "5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36",
+    }
+}
+/// The brand list sent as `sec-ch-ua` (and read by scripts as
+/// `navigator.userAgentData.brands`). Aether keeps its own seat the way a
+/// Chromium-based build lists itself, at the same major version as Chromium.
+pub const SEC_CH_UA: &str = "\"Not=A?Brand\";v=\"99\", \"Aether\";v=\"151\", \"Chromium\";v=\"151\"";
+/// The brand list as a JS array literal for `userAgentData.brands`.
+pub const CHROME_BRANDS_JS: &str = "[{ brand: \"Not=A?Brand\", version: \"99\" }, { brand: \"Aether\", version: \"151\" }, { brand: \"Chromium\", version: \"151\" }]";
+/// `sec-ch-ua-platform` for this machine: the quoted OS name Chrome reports.
+pub fn sec_ch_ua_platform() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "\"Windows\"",
+        "macos" => "\"macOS\"",
+        _ => "\"Linux\"",
+    }
+}
+/// What `navigator.platform` reads on this machine — the value a real Chrome
+/// on the same OS reports (Win32 and MacIntel even on 64-bit/silicon builds).
+pub fn navigator_platform() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "Win32",
+        "macos" => "MacIntel",
+        _ => "Linux x86_64",
+    }
+}
+const SEC_CH_UA_MOBILE: &str = "?0";
+
+/// The client-hint headers a Chromium navigation carries. Real Chrome only
+/// sends them on secure origins; callers keep that rule.
+fn chromium_hint_headers() -> [(&'static str, &'static str); 3] {
+    [
+        ("sec-ch-ua", SEC_CH_UA),
+        ("sec-ch-ua-mobile", SEC_CH_UA_MOBILE),
+        ("sec-ch-ua-platform", sec_ch_ua_platform()),
+    ]
+}
+
+/// The one place a web-page client is born: Chromium identity baked in at
+/// client level, so every request a client makes agrees with every other.
+pub fn chromium_client_builder() -> reqwest::blocking::ClientBuilder {
+    let mut hints = reqwest::header::HeaderMap::new();
+    for (name, value) in chromium_hint_headers() {
+        hints.insert(name, reqwest::header::HeaderValue::from_static(value));
+    }
+    reqwest::blocking::Client::builder()
+        .user_agent(chrome_ua())
+        .default_headers(hints)
+}
+
+/// A top-level navigation — the user typed or clicked an address — carries the
+/// sec-fetch set and `Upgrade-Insecure-Requests` exactly as Chromium does.
+fn apply_document_headers(req: reqwest::blocking::RequestBuilder) -> reqwest::blocking::RequestBuilder {
+    let mut req = req
+        .header("Upgrade-Insecure-Requests", "1")
+        .header("sec-fetch-dest", "document")
+        .header("sec-fetch-mode", "navigate")
+        .header("sec-fetch-site", "none")
+        .header("sec-fetch-user", "?1");
+    for (name, value) in chromium_hint_headers() {
+        req = req.header(name, value);
+    }
+    req
+}
+
+/// A sub-resource (script, sheet, image) says who asked for it through the
+/// sec-fetch trio, with `sec-fetch-site` computed the way Chromium computes it:
+/// same host is `same-origin`, a host sharing the last two labels is the
+/// closest a headerless guess gets to `same-site` (a public-suffix list would
+/// be needed to do better), everything else is `cross-site`.
+fn apply_subresource_headers(
+    req: reqwest::blocking::RequestBuilder,
+    page_url: &str,
+    resource_url: &str,
+    dest: &'static str,
+) -> reqwest::blocking::RequestBuilder {
+    req.header("sec-fetch-dest", dest)
+        .header("sec-fetch-mode", "no-cors")
+        .header("sec-fetch-site", sec_fetch_site_for(page_url, resource_url))
+}
+
+fn origin_host(address: &str) -> Option<String> {
+    Some(Url::parse(address).ok()?.host_str()?.to_ascii_lowercase())
+}
+
+fn registrable_host(host: &str) -> String {
+    if host.parse::<Ipv4Addr>().is_ok() || !host.contains('.') {
+        return host.to_string();
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    let start = labels.len() - 2;
+    labels[start..].join(".")
+}
+
+pub fn sec_fetch_site_for(page_url: &str, resource_url: &str) -> &'static str {
+    match (origin_host(page_url), origin_host(resource_url)) {
+        (Some(page), Some(res)) if page == res => "same-origin",
+        (Some(page), Some(res)) if registrable_host(&page) == registrable_host(&res) => "same-site",
+        _ => "cross-site",
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PageResponse {
@@ -13,6 +145,8 @@ pub struct PageResponse {
     pub status_text: String,
     pub headers: Vec<(String, String)>,
     pub duration_ms: u64,
+    /// What the JavaScript engine did with this page.
+    pub js: crate::js::JsReport,
 }
 
 pub enum NetworkMessage {
@@ -25,12 +159,21 @@ pub enum NetworkMessage {
 pub struct NetworkManager {
     sender: Sender<NetworkMessage>,
     receiver: Receiver<NetworkMessage>,
+    repaint: Option<egui::Context>,
 }
 
 impl NetworkManager {
     pub fn new() -> Self {
         let (sender, receiver) = channel();
-        NetworkManager { sender, receiver }
+        NetworkManager { sender, receiver, repaint: None }
+    }
+
+    /// egui only runs `update` when it decides something is worth repainting. A reply
+    /// that lands after the last frame would sit unread in the channel, which looks
+    /// like a tab frozen on "Loading..." in an idle window. The context lets the
+    /// worker thread ask for the frame that will read it.
+    pub fn set_repaint_context(&mut self, ctx: egui::Context) {
+        self.repaint = Some(ctx);
     }
 
     pub fn try_recv(&self) -> Option<NetworkMessage> {
@@ -39,14 +182,18 @@ impl NetworkManager {
 
     pub fn fetch(&self, tab_id: usize, raw_url: &str) {
         let tx = self.sender.clone();
+        let repaint = self.repaint.clone();
         let target_url = normalize_url(raw_url);
 
         thread::spawn(move || {
-            let res = fetch_url_content(&target_url);
+            let res = guarded_load(&target_url, fetch_url_content);
             let _ = tx.send(NetworkMessage::PageLoaded {
                 tab_id,
                 result: res,
             });
+            if let Some(ctx) = repaint {
+                ctx.request_repaint();
+            }
         });
     }
 }
@@ -211,6 +358,9 @@ impl LoadError {
             "ERR_TOO_MANY_REDIRECTS" => {
                 "Clearing cookies for this site usually breaks a redirect loop."
             }
+            "ERR_AETHER_CRASH" => {
+                "Reloading usually works; if it keeps happening, the page has something in it that Aether's parser cannot handle yet."
+            }
             "ERR_FILE_NOT_FOUND" => {
                 "Check the path, or drag the file onto the window to open it."
             }
@@ -219,7 +369,7 @@ impl LoadError {
     }
 }
 
-fn host_of(url_str: &str) -> String {
+pub(crate) fn host_of(url_str: &str) -> String {
     Url::parse(url_str)
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_string()))
@@ -335,7 +485,199 @@ fn classify_load_error(err: &reqwest::Error, url_str: &str) -> LoadError {
     }
 }
 
+/// A loader that panicked used to end its thread before it could reply, and the
+/// tab it belonged to then waited for a message that could never arrive. Catching
+/// the panic turns that crash into an ordinary error page the tab can render.
+pub fn guarded_load<F>(url_str: &str, load: F) -> Result<PageResponse, LoadError>
+where
+    F: FnOnce(&str) -> Result<PageResponse, LoadError>,
+{
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(url_str)));
+    match outcome {
+        Ok(res) => res,
+        Err(payload) => {
+            // `&payload` would be a reference to the box itself, which is its own
+            // `Any` and hides the panic message, so the box is dereferenced here.
+            let message = panic_message(&*payload);
+            Err(LoadError {
+                code: "ERR_AETHER_CRASH".to_string(),
+                title: "This page made Aether give up".to_string(),
+                description: format!(
+                    "Aether stopped loading {} while working on the response: {}",
+                    host_of(url_str),
+                    message
+                ),
+                detail: message,
+                url: url_str.to_string(),
+            })
+        }
+    }
+}
+
+fn panic_message(payload: &dyn std::any::Any) -> String {
+    if let Some(s) = payload.downcast_ref::<&'static str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "the loader stopped without a message".to_string()
+    }
+}
+
+/// `<meta http-equiv="refresh" content="0;url=/next">` is a redirect written in
+/// markup instead of a 30x status, so the HTTP layer never follows it. Google's
+/// own scriptless answer is one of these, and so are many upgrade notices.
+/// Addresses are cut from the original bytes, never from the lowercased copy,
+/// because a URL's capitalisation is part of it.
+pub fn meta_refresh_target(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut search = 0usize;
+    while let Some(rel) = lower[search..].find("<meta") {
+        let start = search + rel;
+        let end = (start + 400).min(lower.len());
+        search = start + "<meta".len();
+        let tag = &lower[start..end];
+        if !tag.contains("http-equiv=\"refresh\"") && !tag.contains("http-equiv='refresh'") {
+            continue;
+        }
+        let Some(content_at) = tag.find("content=") else { continue };
+        let value_start = start + content_at + "content=".len();
+        let raw = &html[value_start..];
+        let quoted = raw.trim_start_matches(['"', '\'']);
+        let field: String = quoted
+            .chars()
+            .take_while(|c| *c != '"' && *c != '\'' && *c != '>')
+            .collect();
+        for part in field.split(';') {
+            let part = part.trim();
+            let Some((key, value)) = part.split_once('=') else { continue };
+            if key.trim().eq_ignore_ascii_case("url") {
+                let url = value.trim().trim_matches(['\'', '"']);
+                if !url.is_empty() {
+                    return Some(url.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Chrome follows refresh markup the same way it follows a 301, and stops after
+/// a few hops when the page refreshes to itself.
+const MAX_META_REFRESH_HOPS: usize = 3;
+
+/// `#section` moves are a scroll, not a new page; following them would refetch
+/// the document the scripts already ran on.
+fn same_page_ignoring_fragment(current: &str, next: &str) -> bool {
+    let without = |u: &str| {
+        Url::parse(u)
+            .ok()
+            .map(|mut parsed| {
+                parsed.set_fragment(None);
+                parsed.to_string()
+            })
+    };
+    let (Some(a), Some(b)) = (without(current), without(next)) else {
+        return false;
+    };
+    a == b
+}
+
 fn fetch_url_content(url_str: &str) -> Result<PageResponse, LoadError> {
+    let mut page = fetch_url_once(url_str)?;
+    for _ in 0..MAX_META_REFRESH_HOPS {
+        // A script that set `location.href` is a redirect the same way a 301
+        // is, so it is followed with the same budget and the same stop rule.
+        let Some(target) = meta_refresh_target(&page.html).or_else(|| page.js.navigated_to.take()) else {
+            return Ok(page);
+        };
+        let next = resolve_relative_url(&page.url, &target);
+        if next == page.url
+            || !next.starts_with("http")
+            || same_page_ignoring_fragment(&page.url, &next)
+        {
+            return Ok(page);
+        }
+        match fetch_url_once(&next) {
+            Ok(next_page) => page = next_page,
+            // The refresh target failed to load; the page that announced it is
+            // still a real answer, so keep it instead of replacing it with an
+            // error for a URL the user never typed.
+            Err(_) => return Ok(page),
+        }
+    }
+    Ok(page)
+}
+
+/// The page a user ends up seeing: the server's body with its own scripts run,
+/// or an explanation when there is nothing runnable to show. `fetch_src` is how
+/// a `<script src>` reaches the network, so tests can answer it offline.
+///
+/// Returns `(html, notice_composed_by_aether, what_the_engine_said)`.
+pub fn compose_page(
+    body: &str,
+    url: &str,
+    status: u16,
+    headers: &[(String, String)],
+    fetch_src: &mut dyn FnMut(&str) -> Option<String>,
+) -> (String, bool, crate::js::JsReport) {
+    let page_title = extract_title_or(body, url);
+
+    let lower = body.to_ascii_lowercase();
+    let has_scripts = lower.contains("<script");
+    let is_script_heavy = body.len() > 60_000
+        || lower.contains("id=\"root\"")
+        || lower.contains("id=\"app\"")
+        || lower.contains("data-reactroot")
+        || lower.contains("ng-app");
+    let near_empty_denial = !matches!(status, 200..=299) && visible_text_len(&body) < 200;
+    // A page we write ourselves needs no style sheets from its origin, and
+    // fetching those sheets is what turned a blocked site into a spinner.
+    let mut composed_notice = false;
+    let mut final_html = if let Some(reason) = challenge_page_reason(headers, body) {
+        composed_notice = true;
+        blocked_by_site_html(url, &host_of(url), status, &reason)
+    } else if near_empty_denial {
+        composed_notice = true;
+        blocked_by_site_html(
+            url,
+            &host_of(url),
+            status,
+            "The server answered with an error status and almost no readable text.",
+        )
+    } else {
+        body.to_string()
+    };
+
+    // An empty shell is precisely the case the engine exists for, so scripts
+    // run before Aether decides a page has nothing to show. Their own copy of
+    // the tree comes back as markup, which the parser then reads as usual.
+    let mut js = crate::js::JsReport::default();
+    if !composed_notice
+        && has_scripts
+        && (url.starts_with("http://") || url.starts_with("https://"))
+    {
+        let dom = crate::html_parser::HtmlParser::parse(&final_html);
+        let outcome = crate::js::run_scripts(&dom, url, fetch_src);
+        js = crate::js::JsReport::of(&outcome);
+        final_html = outcome.html;
+    }
+
+    // Only now, if the page is still an empty shell, tell the user why.
+    if !composed_notice
+        && visible_text_len(&final_html) < 250
+        && has_scripts
+        && is_script_heavy
+    {
+        final_html = embedded_json_content_html(url, body)
+            .unwrap_or_else(|| spa_notice_html(url, &page_title));
+        composed_notice = true;
+    }
+
+    (final_html, composed_notice, js)
+}
+
+fn fetch_url_once(url_str: &str) -> Result<PageResponse, LoadError> {
     if url_str == "about:welcome" || url_str == "about:home" || url_str == "about:newtab" {
         return Ok(PageResponse {
             url: "about:newtab".to_string(),
@@ -346,6 +688,7 @@ fn fetch_url_content(url_str: &str) -> Result<PageResponse, LoadError> {
             status_text: "OK".to_string(),
             headers: vec![("content-type".to_string(), "text/html; charset=utf-8".to_string())],
             duration_ms: 1,
+            js: Default::default(),
         });
     }
 
@@ -359,6 +702,7 @@ fn fetch_url_content(url_str: &str) -> Result<PageResponse, LoadError> {
             status_text: "OK".to_string(),
             headers: vec![("content-type".to_string(), "text/html; charset=utf-8".to_string())],
             duration_ms: 1,
+            js: Default::default(),
         });
     }
 
@@ -372,6 +716,7 @@ fn fetch_url_content(url_str: &str) -> Result<PageResponse, LoadError> {
             status_text: "OK".to_string(),
             headers: vec![("content-type".to_string(), "text/html; charset=utf-8".to_string())],
             duration_ms: 1,
+            js: Default::default(),
         });
     }
 
@@ -385,6 +730,7 @@ fn fetch_url_content(url_str: &str) -> Result<PageResponse, LoadError> {
             status_text: "OK".to_string(),
             headers: vec![("content-type".to_string(), "text/html; charset=utf-8".to_string())],
             duration_ms: 1,
+            js: Default::default(),
         });
     }
 
@@ -398,6 +744,7 @@ fn fetch_url_content(url_str: &str) -> Result<PageResponse, LoadError> {
             status_text: "OK".to_string(),
             headers: vec![("content-type".to_string(), "text/html; charset=utf-8".to_string())],
             duration_ms: 1,
+            js: Default::default(),
         });
     }
 
@@ -424,6 +771,7 @@ fn fetch_url_content(url_str: &str) -> Result<PageResponse, LoadError> {
                     status_text: "OK".to_string(),
                     headers: vec![("content-type".to_string(), "text/html; charset=utf-8".to_string())],
                     duration_ms: 1,
+                    js: Default::default(),
                 });
             }
             Err(e) => {
@@ -440,8 +788,7 @@ fn fetch_url_content(url_str: &str) -> Result<PageResponse, LoadError> {
 
     // HTTP / HTTPS fetching via reqwest
     let start_time = std::time::Instant::now();
-    let client = reqwest::blocking::Client::builder()
-        .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Aether/1.0")
+    let client = chromium_client_builder()
         .timeout(std::time::Duration::from_secs(12))
         .build()
         .map_err(|e| LoadError {
@@ -452,12 +799,14 @@ fn fetch_url_content(url_str: &str) -> Result<PageResponse, LoadError> {
             url: url_str.to_string(),
         })?;
 
-    let response = client
-        .get(url_str)
-        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-        .header("Accept-Language", "en-US,en;q=0.9,vi;q=0.8")
-        .send()
-        .map_err(|e| classify_load_error(&e, url_str))?;
+    let response = apply_document_headers(
+        client
+            .get(url_str)
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "en-US,en;q=0.9,vi;q=0.8"),
+    )
+    .send()
+    .map_err(|e| classify_load_error(&e, url_str))?;
     let status = response.status().as_u16();
     let status_text = response.status().canonical_reason().unwrap_or("").to_string();
     let headers: Vec<(String, String)> = response
@@ -478,47 +827,64 @@ fn fetch_url_content(url_str: &str) -> Result<PageResponse, LoadError> {
     // than painting a blank page, replay the same query against engines that
     // do serve plain HTML, and say on the page which one answered. Every
     // result below comes from a live engine; nothing is composed here.
-    let (final_url, body) = if is_search_results_url(&final_url) {
-        live_search_body(&final_url, body)
+    let (final_url, body) = if is_search_results_url(&final_url) || is_search_results_url(url_str) {
+        live_search_body(url_str, &final_url, body)
     } else {
         (final_url, body)
     };
 
-    let page_title = extract_title_or(&body, &final_url);
+    // A style sheet and a script are both decoration on a page that is already
+    // in hand. The main client's twelve-second fuse applied once per
+    // sub-resource is how a tab with six sheets stayed on "Loading..." for the
+    // better part of a minute, so sub-resources get a short client.
+    let sub_client = chromium_client_builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap_or_else(|_| client.clone());
 
-    // Pages whose static HTML carries no text at all (JS renders everything)
-    // get a plain explanation instead of a wall of empty skeleton placeholders.
-    let final_html = {
-        let visible = visible_text_len(&body);
-        let lower = body.to_ascii_lowercase();
-        let has_scripts = lower.contains("<script");
-        let is_script_heavy = body.len() > 60_000
-            || lower.contains("id=\"root\"")
-            || lower.contains("id=\"app\"")
-            || lower.contains("data-reactroot")
-            || lower.contains("ng-app");
-        if visible < 250 && has_scripts && is_script_heavy {
-            embedded_json_content_html(&final_url, &body)
-                .unwrap_or_else(|| spa_notice_html(&final_url, &page_title))
-        } else {
-            body.clone()
+    let fetched_at = std::time::Instant::now();
+    let mut fetched = 0usize;
+    let (final_html, composed_notice, js) = compose_page(&body, &final_url, status, &headers, &mut |src| {
+        if fetched >= 8 || fetched_at.elapsed() > std::time::Duration::from_secs(8) {
+            return None;
         }
-    };
+        fetched += 1;
+        apply_subresource_headers(sub_client.get(src).header("Accept", "*/*"), &final_url, src, "script")
+            .send()
+            .ok()
+            .and_then(|resp| resp.text().ok())
+    });
     let title = extract_title_or(&final_html, &final_url);
 
     let mut external_css = Vec::new();
-    let sheet_urls = extract_stylesheet_urls(&final_html);
-    for raw_href in sheet_urls {
+    let sheet_urls = if composed_notice {
+        Vec::new()
+    } else {
+        extract_stylesheet_urls(&final_html)
+    };
+    // A style sheet is decoration on a page that is already in hand. The main
+    // client's twelve-second fuse applied once per sheet is how a tab with six
+    // sheets stayed on "Loading..." for the better part of a minute, so
+    // sub-resources get a short client and the whole pass a hard budget.
+    let css_start = std::time::Instant::now();
+    let budget = std::time::Duration::from_secs(6);
+    for raw_href in sheet_urls.into_iter().take(8) {
+        if css_start.elapsed() >= budget {
+            break;
+        }
         let resolved = resolve_relative_url(&final_url, &raw_href);
         if resolved.starts_with("http://") || resolved.starts_with("https://") {
-            if let Ok(css_resp) = client.get(&resolved).header("Accept", "text/css,*/*;q=0.1").send() {
+            if let Ok(css_resp) = apply_subresource_headers(sub_client.get(&resolved).header("Accept", "text/css,*/*;q=0.1"), &final_url, &resolved, "style").send() {
                 if css_resp.status().is_success() {
                     if let Ok(css_text) = css_resp.text() {
                         let nested_imports = extract_css_imports(&css_text);
-                        for imp in nested_imports {
+                        for imp in nested_imports.into_iter().take(4) {
+                            if css_start.elapsed() >= budget {
+                                break;
+                            }
                             let imp_res = resolve_relative_url(&resolved, &imp);
                             if imp_res.starts_with("http://") || imp_res.starts_with("https://") {
-                                if let Ok(n_resp) = client.get(&imp_res).header("Accept", "text/css,*/*;q=0.1").send() {
+                                if let Ok(n_resp) = apply_subresource_headers(sub_client.get(&imp_res).header("Accept", "text/css,*/*;q=0.1"), &final_url, &imp_res, "style").send() {
                                     if n_resp.status().is_success() {
                                         if let Ok(n_text) = n_resp.text() {
                                             external_css.push(n_text);
@@ -543,6 +909,7 @@ fn fetch_url_content(url_str: &str) -> Result<PageResponse, LoadError> {
         status_text,
         headers,
         duration_ms,
+        js,
     })
 }
 
@@ -708,7 +1075,51 @@ fn spa_notice_html(url: &str, title: &str) -> String {
     let host = host_of(url);
     let safe_title = title.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     format!(
-        "<html><head><title>{safe_title}</title></head><body style='background-color: #202124; color: #e8eaed; font-family: sans-serif; margin: 0;'><div style='max-width: 560px; margin: 64px 0 0 64px;'><h1 style='font-size: 22px; color: #e8eaed; margin: 0 0 16px 0;'>{host} needs JavaScript to show its content</h1><p style='font-size: 14px; color: #9aa0a6; margin: 0 0 12px 0;'>Aether renders plain HTML and CSS with no JavaScript engine, so this page's text never arrives — scripts fetch it after load. Only empty placeholders would be visible.</p><p style='font-size: 13px; color: #9aa0a6; margin: 0;'>Open the original page in a JavaScript-capable browser: <a href='{url}' style='color: #8ab4f8;'>{url}</a></p></div></body></html>"
+        "<html><head><title>{safe_title}</title></head><body style='background-color: #202124; color: #e8eaed; font-family: sans-serif; margin: 0;'><div style='max-width: 560px; margin: 64px 0 0 64px;'><h1 style='font-size: 22px; color: #e8eaed; margin: 0 0 16px 0;'>{host} had nothing to show after its scripts ran</h1><p style='font-size: 14px; color: #9aa0a6; margin: 0 0 12px 0;'>Aether ran this page's JavaScript and rendered what came back. What is left is an empty shell: the page fills it with data its scripts request, and the engine here has no network of its own, so only placeholders would be visible.</p><p style='font-size: 13px; color: #9aa0a6; margin: 0;'>Open the original page in a JavaScript-capable browser: <a href='{url}' style='color: #8ab4f8;'>{url}</a></p></div></body></html>"
+    )
+}
+
+/// A site that refuses a scriptless visitor answers with a challenge page
+/// instead of its content: a 403, a `cf-mitigated: challenge` header and a
+/// body holding only "Just a moment...". That body is long enough to look like
+/// a real page to the SPA detector and short enough to paint as a blank grey
+/// sheet, so the reason has to be read out of the response and named.
+pub fn challenge_page_reason(headers: &[(String, String)], html: &str) -> Option<String> {
+    let mitigated = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("cf-mitigated") && v.to_ascii_lowercase().contains("challenge")
+    });
+    let lower = html.to_ascii_lowercase();
+    let served_a_challenge = mitigated
+        || lower.contains("just a moment")
+        || lower.contains("enable javascript and cookies to continue")
+        || lower.contains("checking your browser before connecting")
+        || lower.contains("__cf_chl_opt");
+    if !served_a_challenge {
+        return None;
+    }
+    // An article quoting the challenge's caption is still an article. Only a
+    // response that carries no readable content of its own is a wall.
+    if visible_text_len(html) > 600 {
+        return None;
+    }
+    let who = if mitigated || lower.contains("cloudflare") {
+        "Cloudflare's browser check"
+    } else {
+        "the site's bot check"
+    };
+    Some(format!(
+        "{who} answered this request with a challenge page instead of the article."
+    ))
+}
+
+/// The explanation shown in place of a challenge page. It reports what the
+/// server did, not what we think the page contains, and links the original
+/// address so a JavaScript-capable browser can settle the check.
+pub fn blocked_by_site_html(url: &str, host: &str, status: u16, reason: &str) -> String {
+    let safe_host = escape_html_text(host);
+    let safe_reason = escape_html_text(reason);
+    format!(
+        "<html><head><title>{safe_host} blocked this request</title></head><body style='background-color: #202124; color: #e8eaed; font-family: sans-serif; margin: 0;'><div style='max-width: 560px; margin: 64px 0 0 64px;'><h1 style='font-size: 22px; color: #e8eaed; margin: 0 0 16px 0;'>{safe_host} sent HTTP {status} and a challenge, not a page</h1><p style='font-size: 14px; color: #9aa0a6; margin: 0 0 12px 0;'>{safe_reason} Aether asks for pages with plain HTTP and no JavaScript engine, so it cannot run that check and would only paint the challenge's few words.</p><p style='font-size: 13px; color: #9aa0a6; margin: 0 0 12px 0;'>Nothing about this site was invented or fetched from elsewhere: the page below is empty because the server withheld it.</p><p style='font-size: 13px; color: #9aa0a6; margin: 0;'>Open the original page in a JavaScript-capable browser: <a href='{url}' style='color: #8ab4f8;'>{url}</a></p></div></body></html>"
     )
 }
 
@@ -1022,6 +1433,25 @@ pub fn is_search_results_url(url_str: &str) -> bool {
     RESULTS_PATHS.iter().any(|path| lower.contains(path))
 }
 
+/// The address the user actually searched Google on, as opposed to a page that
+/// merely mentions Google. A `sorry` interstitial keeps `google.com` in the
+/// address but changes the path, so it is not treated as the search itself.
+pub fn is_google_serp_url(url_str: &str) -> bool {
+    let lower = url_str.to_ascii_lowercase();
+    let Some(host) = lower.split("://").nth(1).and_then(|rest| rest.split('/').next()) else {
+        return false;
+    };
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    let has_query = lower.contains("?q=") || lower.contains("&q=");
+    // `google` plus at most two short labels: google.com, google.fr,
+    // google.com.vn, google.co.uk, and not google.com.evil.net.
+    let labels: Vec<&str> = host.split('.').collect();
+    let google_host = labels.len() <= 3
+        && labels.first() == Some(&"google")
+        && labels[1..].iter().all(|label| (2..=3).contains(&label.len()));
+    google_host && has_query && lower.contains("/search")
+}
+
 /// Links that point at the indexed web instead of at the engine itself. A
 /// response with none of these carries no results, whatever its status code.
 pub fn organic_result_links(html: &str) -> usize {
@@ -1068,16 +1498,607 @@ fn plain_reader_client() -> reqwest::blocking::Client {
         .clone()
 }
 
+/// The browser-shaped client, kept separate so a search can be re-asked with
+/// both identities instead of inheriting whichever one the first request used.
+fn serp_browser_client() -> reqwest::blocking::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            chromium_client_builder()
+                .timeout(std::time::Duration::from_secs(12))
+                .build()
+                .expect("client with only defaults builds")
+        })
+        .clone()
+}
+
+/// Google's answer to one address is not stable: the same query returns a page
+/// that needs JavaScript, or a 429, and then a full results page moments later.
+/// Re-asking Google in the plain-HTML dialects it still serves is what keeps a
+/// Google search Google's own answer rather than another engine's.
+///
+/// Four requests is the ceiling on purpose. Past that the retries are what keep
+/// the address on the throttled list, and the search gets worse, not better.
+///
+/// The same logic sets the cooldown: when a search exhausts the retries, the
+/// address is demonstrably on the list, so the next searches ask Google nothing
+/// at all. Hammering a refusal is how a temporary block becomes a permanent one.
+fn google_answers_again(url_str: &str) -> Option<String> {
+    if !url_str.to_ascii_lowercase().contains("google.com/search") {
+        return None;
+    }
+    if google_is_refusing_us() {
+        return None;
+    }
+    let sep = if url_str.contains('?') { '&' } else { '?' };
+    let attempts = [
+        url_str.to_string(),
+        format!("{url_str}{sep}gbv=1&num=20"),
+    ];
+    let reader = plain_reader_client();
+    let browser = serp_browser_client();
+    for (index, target) in attempts.iter().enumerate() {
+        if index > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+        }
+        for client in [&browser, &reader] {
+            let Ok(response) = client
+                .get(target)
+                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .send()
+            else {
+                continue;
+            };
+            let Ok(text) = response.text() else { continue };
+            if organic_result_links(&text) >= MIN_ORGANIC_RESULTS {
+                GOOGLE_REFUSED_UNTIL_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+                return Some(text);
+            }
+        }
+    }
+    GOOGLE_REFUSED_UNTIL_MS.store(
+        now_ms() + GOOGLE_REFUSION_COOLDOWN_MS,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    None
+}
+
+const GOOGLE_REFUSION_COOLDOWN_MS: i64 = 4 * 60 * 1000;
+
+static GOOGLE_REFUSED_UNTIL_MS: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(0);
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+fn google_is_refusing_us() -> bool {
+    now_ms() < GOOGLE_REFUSED_UNTIL_MS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Keeps the engine's own answer when it contains results; otherwise replays
 /// the query against plain-HTML engines and returns their live page.
-fn live_search_body(url_str: &str, body: String) -> (String, String) {
+/// Credentials for Google's official search API. Environment first (a shell can
+/// export them), then `~/.config/aether/google.json` with
+/// `{"api_key": "...", "search_engine_id": "..."}`, because a window manager
+/// launch does not carry a shell environment.
+fn google_search_api_config() -> Option<(String, String)> {
+    let from_env = || {
+        let key = std::env::var("AETHER_GOOGLE_API_KEY").ok().filter(|k| !k.is_empty())?;
+        let engine = std::env::var("AETHER_GOOGLE_CSE_ID").ok().filter(|e| !e.is_empty())?;
+        Some((key, engine))
+    };
+    if let Some(config) = from_env() {
+        return Some(config);
+    }
+    let text = std::fs::read_to_string(google_config_path()?).ok()?;
+    parse_google_config(&text)
+}
+
+/// Shape of `~/.config/aether/google.json`.
+pub fn parse_google_config(text: &str) -> Option<(String, String)> {
+    let value = serde_json::from_str::<serde_json::Value>(text).ok()?;
+    let key = value.get("api_key").and_then(|v| v.as_str()).filter(|s| !s.is_empty())?.to_string();
+    let engine = value
+        .get("search_engine_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    Some((key, engine))
+}
+
+/// Where the credentials live, or None on a machine with no home directory.
+pub fn google_config_path() -> Option<String> {
+    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty())?;
+    Some(format!("{home}/.config/aether/google.json"))
+}
+
+/// What the settings panel accepts: two non-empty values made of characters
+/// Google's own keys use, so a paste that picked up a quote or a newline is
+/// refused instead of written into the config file.
+pub fn validate_google_config(api_key: &str, engine_id: &str) -> Result<(String, String), String> {
+    let key = api_key.trim();
+    let engine = engine_id.trim();
+    if key.is_empty() || engine.is_empty() {
+        return Err("Both the API key and the search engine ID are required.".to_string());
+    }
+    // Characters that could break out of the JSON string or the header it ends
+    // up in; a real Google key is alphanumerics plus a few marks.
+    let safe = |s: &str| s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c));
+    if !safe(key) || !safe(engine) {
+        return Err("The key and ID contain characters Google does not use.".to_string());
+    }
+    Ok((key.to_string(), engine.to_string()))
+}
+
+/// Persist the credentials the settings panel collects. The file holds a secret,
+/// so it is created private and written whole, never appended to an old key.
+pub fn save_google_config(api_key: &str, engine_id: &str) -> Result<String, String> {
+    let (key, engine) = validate_google_config(api_key, engine_id)?;
+    let path = google_config_path().ok_or("No home directory to store the key in.")?;
+    let dir = std::path::Path::new(&path)
+        .parent()
+        .ok_or("Config path has no directory.")?
+        .to_path_buf();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {dir:?}: {e}"))?;
+    let json = format!(
+        "{{\n  \"api_key\": \"{key}\",\n  \"search_engine_id\": \"{engine}\"\n}}\n"
+    );
+    std::fs::write(&path, json).map_err(|e| format!("Could not write {path}: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(path)
+}
+
+/// Forget the credentials, so a search goes back to Google's free surfaces.
+pub fn clear_google_config() -> Result<(), String> {
+    let Some(path) = google_config_path() else { return Ok(()) };
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Could not remove {path}: {e}")),
+    }
+}
+
+/// The credentials already on disk, for a panel that must not echo a secret it
+/// did not type in. Returns only whether each field is set.
+pub fn google_config_saved() -> (bool, bool) {
+    let text = google_config_path().and_then(|p| std::fs::read_to_string(p).ok());
+    match text.as_deref().and_then(parse_google_config) {
+        Some((key, engine)) => (!key.is_empty(), !engine.is_empty()),
+        None => (false, false),
+    }
+}
+
+/// Google's own autocomplete answers a scriptless client without a bot check,
+/// so its related searches join the news items as Google's contribution to a
+/// page whose web results had to be borrowed from another engine.
+pub fn google_related_searches(query: &str) -> Vec<String> {
+    let encoded = url::form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>();
+    let url = format!("https://suggestqueries.google.com/complete/search?client=firefox&q={encoded}");
+    let Ok(response) = plain_reader_client().get(&url).send() else {
+        return Vec::new();
+    };
+    if !response.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(text) = response.text() else {
+        return Vec::new();
+    };
+    related_search_terms(&text)
+}
+
+/// The terms Google suggests for a query, without the query itself.
+pub fn related_search_terms(payload: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return Vec::new();
+    };
+    let Some(list) = value.get(1).and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let asked = value
+        .get(0)
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    list.iter()
+        .filter_map(|item| item.as_str())
+        .map(str::trim)
+        .filter(|term| !term.is_empty() && term.to_ascii_lowercase() != asked)
+        .take(8)
+        .map(String::from)
+        .collect()
+}
+
+/// Related searches as Google renders them: words that lead back to Google.
+pub fn related_searches_html(terms: &[String]) -> String {
+    if terms.is_empty() {
+        return String::new();
+    }
+    let items = terms
+        .iter()
+        .map(|term| {
+            let encoded = url::form_urlencoded::byte_serialize(term.as_bytes()).collect::<String>();
+            format!(
+                "<a href=\"https://www.google.com/search?q={encoded}\" style=\"display:inline-block;margin:2px 8px 2px 0;padding:4px 10px;font-size:13px\">{}</a>",
+                escape_html_text(term)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    format!(
+        "<div style=\"max-width:660px;padding:12px 16px 4px 16px\">\
+         <div style=\"font-size:14px;color:#202124;margin-bottom:6px\">Google\u{2019}s related searches</div>\
+         {items}</div>"
+    )
+}
+
+/// Google's news index for the same words, from Google News RSS. This is Google's
+/// own answer and it answers a scriptless client without a bot check, so it is
+/// worth showing when the web SERP refuses to.
+fn google_news_results(query: &str) -> Option<(String, String)> {
+    let encoded = url::form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>();
+    let feed = format!(
+        "https://news.google.com/rss/search?q={encoded}&hl=en-US&gl=US&ceid=US:en"
+    );
+    let response = plain_reader_client().get(&feed).send().ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let xml = response.text().ok()?;
+    let items = rss_items(&xml, 12);
+    if items.is_empty() {
+        return None;
+    }
+    let block = items
+        .iter()
+        .map(|item| {
+            format!(
+                "<div style=\"margin:0 0 22px 0\"><a href=\"{link}\" style=\"font-size:18px;color:#1a0dab\">{title}</a>\
+                 <div style=\"font-size:12px;color:#70757a\">{source} &middot; {date}</div></div>",
+                link = escape_html_text(&item.link),
+                title = escape_html_text(&item.title),
+                source = escape_html_text(&item.source),
+                date = escape_html_text(&item.date),
+            )
+        })
+        .collect::<String>();
+    Some((format!("https://news.google.com/search?q={encoded}"), block))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RssItem {
+    pub title: String,
+    pub link: String,
+    pub source: String,
+    pub date: String,
+}
+
+/// `<item>` entries of an RSS feed, in feed order.
+pub fn rss_items(xml: &str, limit: usize) -> Vec<RssItem> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<item>") {
+        let after = &rest[start + 6..];
+        let Some(end) = after.find("</item>") else { break };
+        let item = &after[..end];
+        let field = |tag: &str| -> Option<String> {
+            // Google News writes `<source url="https://…">Name</source>`, so the
+            // tag name alone is not enough to find the value.
+            let open = format!("<{tag}");
+            let start = item.find(&open)?;
+            let after_name = &item[start + open.len()..];
+            if !after_name.starts_with('>') && !after_name.starts_with(' ') {
+                return None;
+            }
+            let gt = after_name.find('>')?;
+            let value_from = start + open.len() + gt + 1;
+            let value_to = value_from + item[value_from..].find(&format!("</{tag}>"))?;
+            Some(xml_text(&item[value_from..value_to]).trim().to_string())
+        };
+        let (Some(title), Some(link)) = (field("title"), field("link")) else {
+            rest = &after[end..];
+            continue;
+        };
+        out.push(RssItem {
+            title,
+            link,
+            source: field("source").unwrap_or_default(),
+            date: field("pubDate").unwrap_or_default(),
+        });
+        rest = &after[end..];
+        if out.len() == limit {
+            break;
+        }
+    }
+    out
+}
+
+/// The block Google News produces, wrapped as a page of its own for the case
+/// where no other engine answers either.
+fn google_news_page(query: &str, block: &str) -> String {
+    let encoded = url::form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>();
+    format!(
+        "<html><head><title>{q} - Google News</title></head><body>\
+         <div style=\"padding:14px 16px;border-bottom:1px solid #dadce0;font-size:14px;color:#5f6368\">\
+         Google\u{2019}s web results for \u{201c}{q}\u{201d} sit behind a bot check from this network, so this is \
+         Google\u{2019}s own news index &mdash; <a href=\"https://www.google.com/search?q={encoded}\">open the web search</a>.\
+         </div>\
+         <div style=\"max-width:660px;margin:24px auto 0 0;padding:0 16px\">{block}</div>\
+         </body></html>",
+        q = escape_html_text(query),
+        encoded = encoded,
+        block = block,
+    )
+}
+
+/// Google's own answer when its web SERP will not speak to a client that
+/// cannot run JavaScript: the news index and the related searches Google
+/// suggests, plus a link to the page Google does serve to browsers. Nothing
+/// here comes from another engine's index, which is the point.
+/// Google's scriptless answer is a page whose only content is a refresh
+/// directive pointing at `/httpservice/retry/enablejs`, and that target page
+/// holds no script and no results either: it is Google's own instruction to
+/// turn JavaScript on. Saying so is the truest description of what happened,
+/// and it rules out the one route that looked promising.
+pub fn js_gate_reason(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    if !lower.contains("/httpservice/retry/enablejs") && !lower.contains("emsg=sg_rel") {
+        return None;
+    }
+    Some(
+        "Google's server returned a page whose only instruction is a refresh to /httpservice/retry/enablejs, \
+         and that address answers with a notice telling the visitor to enable JavaScript. It carries no \
+         results and no script that could fetch them, so Google's web index was never reached over this \
+         connection."
+            .to_string(),
+    )
+}
+
+fn google_only_page(query: &str, news_block: Option<&str>, refusal: Option<&str>) -> String {
+    let encoded = url::form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>();
+    let related = related_searches_html(&google_related_searches(query));
+    let inner = match news_block {
+        Some(block) => format!("{block}{related}"),
+        None => related,
+    };
+    // When credentials are on file Google was asked directly, so its refusal
+    // is the most useful sentence on the page; otherwise the reason comes from
+    // the shape of the answer Google actually sent.
+    let refusal_line = match refusal {
+        Some(reason) => format!(
+            "<div style=\"padding:10px 16px;font-size:13px;color:#b3261e\">What Google sent instead of web results: {reason}</div>",
+            reason = escape_html_text(reason),
+        ),
+        None => String::new(),
+    };
+    let found = if news_block.is_some() {
+        "Google\u{2019}s news index and "
+    } else {
+        ""
+    };
+    format!(
+        "<html><head><title>{q} - Google Search</title></head><body>\
+         <div style=\"padding:14px 16px;border-bottom:1px solid #dadce0;font-size:14px;color:#5f6368\">\
+         Google builds its web results for \u{201c}{q}\u{201d} in JavaScript, which Aether does not run yet, so the page it \
+         sent back has no links in it. Below is {found}Google\u{2019}s own suggestions for those words \u{2014} nothing \
+         borrowed from another engine. <a href=\"https://www.google.com/search?q={encoded}\">Open Google\u{2019}s results</a>.\
+         </div>\
+         {refusal_line}<div style=\"max-width:660px;margin:24px auto 0 0;padding:0 16px\">{inner}</div>\
+         {hint}\
+         </body></html>",
+        q = escape_html_text(query),
+        encoded = encoded,
+        found = found,
+        inner = inner,
+        refusal_line = refusal_line,
+        hint = if google_search_api_config().is_none() { GOOGLE_API_HINT } else { "" },
+    )
+}
+
+/// CDATA sections and the five XML entities appear inside RSS text fields.
+fn xml_text(raw: &str) -> String {
+    let body = if raw.starts_with("<![CDATA[") && raw.ends_with("]]>") {
+        &raw[9..raw.len() - 3]
+    } else {
+        raw
+    };
+    body.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+}
+
+/// Google's organic results, asked for through Google's own documented API.
+/// The `/search` page answers a scriptless client with a bot check, but the
+/// Custom Search JSON API answers a plain HTTPS GET with the same results and
+/// is the supported way to ask. It needs credentials the user creates at
+/// https://console.cloud.google.com (100 queries a day are free); with no
+/// environment set, this returns None and the plain-HTML engines take over.
+/// What Google said about the credentials on file. A key that is wrong and a
+/// key that is right but not enabled for this API look the same from outside,
+/// and the user can only fix the one they can name.
+pub enum GoogleApiCall {
+    Results(String),
+    Refused(String),
+    NoCredentials,
+}
+
+/// Google's own answer to the question, in Google's own words plus the step
+/// that usually fixes it. Returns None for a response that carries no error.
+pub fn explain_google_api_error(json: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(json).ok()?;
+    let error = value.get("error")?;
+    let message = error
+        .get("message")
+        .and_then(|m| m.as_str())
+        .unwrap_or("Google refused this request.")
+        .to_string();
+    let reason = error
+        .get("details")
+        .and_then(|d| d.as_array())
+        .and_then(|list| {
+            list.iter().find_map(|entry| {
+                entry
+                    .get("reason")
+                    .and_then(|r| r.as_str())
+                    .map(|r| r.to_string())
+            })
+        })
+        .unwrap_or_default();
+    let status = error.get("status").and_then(|v| v.as_str()).unwrap_or("");
+    let fix = if reason == "API_KEY_INVALID" || message.contains("API key not valid") {
+        "Check the key in the panel: it starts with AIza and is copied whole."
+    } else if message.contains("unregistered callers") {
+        // Google's words for a request that arrived with no key at all, which
+        // is what a half-filled settings panel sends.
+        "No API key reached Google with this request, so the engine ID was not checked either."
+    } else if reason.contains("PERMISSION_DENIED")
+        || status == "PERMISSION_DENIED"
+        || message.contains("don't have permission")
+    {
+        "Enable the Custom Search JSON API for the project the key belongs to."
+    } else if reason == "RESOURCE_EXHAUSTED" || message.to_ascii_lowercase().contains("quota") {
+        "The free 100 queries a day are used up; the limit resets at midnight Pacific."
+    } else if message.contains("search engine") || message.contains("cx") {
+        "The engine ID is wrong or the engine is not published: it looks like a:0123456789:abcd."
+    } else {
+        "Google answered this request itself; the message above is verbatim from it."
+    };
+    Some(format!("{message} \u{2014} {fix}"))
+}
+
+fn google_custom_search(query: &str) -> GoogleApiCall {
+    let Some((key, engine)) = google_search_api_config() else {
+        return GoogleApiCall::NoCredentials;
+    };
+    let encoded = url::form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>();
+    let api = format!(
+        "https://www.googleapis.com/customsearch/v1?key={}&cx={}&q={}&num=10",
+        key, engine, encoded
+    );
+    let Ok(response) = plain_reader_client().get(&api).send() else {
+        return GoogleApiCall::Refused(
+            "Could not reach googleapis.com from this network.".to_string(),
+        );
+    };
+    let status = response.status();
+    let Ok(text) = response.text() else {
+        return GoogleApiCall::Refused("Google returned a body that could not be read.".to_string());
+    };
+    if !status.is_success() {
+        let explained = explain_google_api_error(&text).unwrap_or_else(|| format!(
+            "Google answered {status} for the API request."
+        ));
+        return GoogleApiCall::Refused(explained);
+    }
+    let value = match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(v) => v,
+        Err(_) => return GoogleApiCall::Refused("Google answered with something that is not JSON.".to_string()),
+    };
+    let Some(items) = value.get("items").and_then(|v| v.as_array()) else {
+        let explained = explain_google_api_error(&text).unwrap_or_else(|| {
+            "Google accepted the request but had no results for these words.".to_string()
+        });
+        return GoogleApiCall::Refused(explained);
+    };
+    match google_results_html(query, items) {
+        Some(html) => GoogleApiCall::Results(html),
+        None => GoogleApiCall::Refused(
+            "Google's results carried no links, so nothing was painted from them.".to_string(),
+        ),
+    }
+}
+
+/// The `items` array of a Custom Search response, painted as results.
+pub fn google_results_html(query: &str, items: &[serde_json::Value]) -> Option<String> {
+    let results = items
+        .iter()
+        .take(10)
+        .filter_map(|item| {
+            let link = item.get("link").and_then(|v| v.as_str()).unwrap_or("");
+            if link.is_empty() {
+                return None;
+            }
+            let title = item.get("title").and_then(|v| v.as_str()).unwrap_or(link);
+            let snippet = item.get("snippet").and_then(|v| v.as_str()).unwrap_or("");
+            let host = item.get("displayLink").and_then(|v| v.as_str()).unwrap_or(link);
+            Some(format!(
+                "<div style=\"margin:0 0 26px 0\"><div style=\"font-size:13px;color:#202124\">{host}</div>\
+                 <a href=\"{link}\" style=\"font-size:20px;color:#1a0dab\">{title}</a>\
+                 <div style=\"font-size:14px;color:#4d5156\">{snippet}</div></div>",
+                host = escape_html_text(host),
+                link = escape_html_text(link),
+                title = escape_html_text(title),
+                snippet = escape_html_text(snippet),
+            ))
+        })
+        .collect::<String>();
+    if results.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "<html><head><title>{q} - Google Search</title></head><body>\
+         <div style=\"padding:14px 16px;border-bottom:1px solid #dadce0;font-size:14px;color:#5f6368\">\
+         Google results for \u{201c}{q}\u{201d}, served by Google\u{2019}s Custom Search JSON API.</div>\
+         <div style=\"max-width:660px;margin:24px auto 0 0;padding:0 16px\">{results}</div>\
+         </body></html>",
+        q = escape_html_text(query),
+        results = results,
+    ))
+}
+
+/// Where the user can turn this into Google's own web results. Stated on every
+/// page that had to borrow another engine, because the alternative is a guess.
+pub const GOOGLE_API_HINT: &str = "<div style=\"padding:8px 16px 12px 16px;font-size:12px;color:#5f6368\">Want Google\u{2019}s own web results here? Open the menu \u{22ee} and choose \u{201c}Google web results\u{2026}\u{201d}, then paste an API key and a search engine id \u{2014} Google\u{2019}s Custom Search JSON API is free for 100 queries a day, and the panel saves them to <code>~/.config/aether/google.json</code> for you.</div>";
+
+fn live_search_body(requested: &str, url_str: &str, body: String) -> (String, String) {
     if organic_result_links(&body) >= MIN_ORGANIC_RESULTS {
         return (url_str.to_string(), body);
     }
-    let Some(query) = extract_query_param(url_str, "q") else {
+    if let Some(google) = google_answers_again(requested) {
+        return (requested.to_string(), google);
+    }
+    // The address Google redirected to is a bot check whose own `q` is a
+    // session token, so the words to search come from what was typed.
+    let Some(query) = extract_query_param(requested, "q")
+        .or_else(|| extract_query_param(url_str, "q"))
+    else {
         return (url_str.to_string(), body);
     };
     let encoded = url::form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>();
+    let google_address = format!("https://www.google.com/search?q={encoded}");
+    let api_refusal = match google_custom_search(&query) {
+        GoogleApiCall::Results(html) => return (google_address, html),
+        GoogleApiCall::Refused(reason) => Some(reason),
+        GoogleApiCall::NoCredentials => None,
+    };
+    let reason = api_refusal.or_else(|| js_gate_reason(&body));
+    // Google's news index answers a scriptless client even when the web SERP
+    // refuses to, so Google's own items are collected before any third engine
+    // is asked and are shown on top of whatever that engine returns.
+    let news = google_news_results(&query);
+    // A Google address is answered by Google or not at all. Another engine's
+    // index is a good answer to the words, but it is not Google's answer, and
+    // showing it under a google.com address is what the user ruled out.
+    if is_google_serp_url(requested) || is_google_serp_url(url_str) {
+        return (
+            google_address,
+            google_only_page(
+                &query,
+                news.as_ref().map(|(_, block)| block.as_str()),
+                reason.as_deref(),
+            ),
+        );
+    }
     let fallbacks = [
         // Brave still serves a full static results page to a scriptless client;
         // DuckDuckGo's html/ and lite/ endpoints are built for the same job but
@@ -1099,6 +2120,9 @@ fn live_search_body(url_str: &str, body: String) -> (String, String) {
     for step in 0..fallbacks.len() {
         let index = (start + step) % fallbacks.len();
         let (engine, fallback_url) = (&fallbacks[index].0, &fallbacks[index].1);
+        if engine_is_resting(fallback_url) {
+            continue;
+        }
         let Ok(response) = reader
             .get(fallback_url)
             .header("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8")
@@ -1107,18 +2131,83 @@ fn live_search_body(url_str: &str, body: String) -> (String, String) {
         else {
             continue;
         };
+        // A 429 from an engine is that engine's own bot check. Its footer links
+        // pass the organic-link count, which is how a blocked page used to end up
+        // painted as if it were the results.
+        if !response.status().is_success() {
+            rest_engine(fallback_url);
+            continue;
+        }
         let Ok(text) = response.text() else { continue };
         if organic_result_links(&text) >= MIN_ORGANIC_RESULTS {
+            clear_rest(fallback_url);
             LAST_ANSWERING_ENGINE.store(index, std::sync::atomic::Ordering::Relaxed);
-            let notice = search_source_notice(&query, engine, fallback_url);
+            let mut notice = search_source_notice(&query, engine, fallback_url);
+            if google_search_api_config().is_none() {
+                notice.push_str(GOOGLE_API_HINT);
+            }
+            if let Some((_, block)) = &news {
+                notice.push_str(&format!(
+                    "<div style=\"padding:12px 16px 0 16px;font-size:13px;color:#5f6368\">Also Google\u{2019}s own answer \u{2014} news results for \u{201c}{}\u{201d}:</div>\
+                     <div style=\"max-width:660px;padding:8px 16px 0 16px\">{block}</div>",
+                    escape_html_text(&query)
+                ));
+            }
+            notice.push_str(&related_searches_html(&google_related_searches(&query)));
             return (fallback_url.clone(), inject_after_opening_body(&text, &notice));
         }
+    }
+    if let Some((_, block)) = news {
+        let block = format!("{block}{}", related_searches_html(&google_related_searches(&query)));
+        let mut page = google_news_page(&query, &block);
+        if google_search_api_config().is_none() {
+            page = page.replace("</body>", &format!("{GOOGLE_API_HINT}</body>"));
+        }
+        return (format!("https://news.google.com/search?q={encoded}"), page);
     }
     (url_str.to_string(), search_unanswered_html(&query, url_str))
 }
 
 static LAST_ANSWERING_ENGINE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+
+/// How long an engine that just refused us gets left alone. A refusal is a
+/// promise that the next request will be refused too, and asking anyway is how
+/// a short timeout turns into a long one.
+const ENGINE_REFUSION_COOLDOWN_MS: i64 = 3 * 60 * 1000;
+
+fn engine_refusals() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, i64>> {
+    static REFUSALS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> =
+        std::sync::OnceLock::new();
+    REFUSALS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn engine_host(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(String::from))
+        .unwrap_or_else(|| url.to_string())
+}
+
+fn engine_is_resting(url: &str) -> bool {
+    let refusals = engine_refusals();
+    refusals
+        .get(&engine_host(url))
+        .is_some_and(|until| *until > now_ms())
+}
+
+fn rest_engine(url: &str) {
+    let mut refusals = engine_refusals();
+    refusals.insert(engine_host(url), now_ms() + ENGINE_REFUSION_COOLDOWN_MS);
+}
+
+fn clear_rest(url: &str) {
+    let mut refusals = engine_refusals();
+    refusals.remove(&engine_host(url));
+}
 
 /// No plain-HTML engine answered this time. Say so plainly rather than leaving
 /// the user with an empty shell that looks like a broken renderer.
@@ -1134,7 +2223,7 @@ fn search_unanswered_html(query: &str, url_str: &str) -> String {
 /// like a locally invented results list.
 pub fn search_source_notice(query: &str, engine: &str, engine_url: &str) -> String {
     format!(
-        "<div style=\"background:#fef7e0;color:#5f4b00;padding:10px 16px;font-size:13px\">Google returned a page that needs JavaScript. These are live results from <a href=\"{engine_url}\">{engine}</a> for \u{201c}{}\u{201d}.</div>",
+        "<div style=\"background:#fef7e0;color:#5f4b00;padding:10px 16px;font-size:13px\">Google answered with a bot check instead of results. These are live results from <a href=\"{engine_url}\">{engine}</a> for \u{201c}{}\u{201d}.</div>",
         escape_html_text(query)
     )
 }
@@ -1663,3 +2752,121 @@ pub const CREDITS_HTML: &str = r#"
 </body>
 </html>
 "#;
+
+#[cfg(test)]
+mod search_source_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn a_refused_google_is_not_asked_again_until_the_cooldown_passes() {
+        GOOGLE_REFUSED_UNTIL_MS.store(now_ms() + 60_000, Ordering::Relaxed);
+        assert!(
+            google_answers_again("https://www.google.com/search?q=linux+kernel").is_none(),
+            "inside the cooldown a Google search must not send a request at all"
+        );
+        GOOGLE_REFUSED_UNTIL_MS.store(0, Ordering::Relaxed);
+        assert!(
+            google_answers_again("https://example.com").is_none(),
+            "only a Google address may re-ask Google"
+        );
+    }
+
+
+
+    #[test]
+    fn an_engine_that_refused_is_left_alone_until_it_has_calm() {
+        let url = "https://search.brave.com/search?q=quiet";
+        clear_rest(url);
+        assert!(!engine_is_resting(url), "a fresh address is asked");
+        rest_engine(url);
+        assert!(engine_is_resting(url), "a refused address must not be re-asked");
+        clear_rest(url);
+        assert!(!engine_is_resting(url), "an answer lifts the refusal");
+    }
+
+}
+
+/// The impersonated identity is only coherent while every string that names a
+/// version names the same one, and every string that claims Chromium carries
+/// Chromium's own markers.
+#[cfg(test)]
+mod chromium_identity_tests {
+    use super::*;
+
+    #[test]
+    fn every_identity_string_names_the_same_chromium_version() {
+        assert_eq!(CHROME_VERSION, "151");
+        assert!(chrome_ua().contains("Chrome/151."), "the UA must name the same major version");
+        assert!(
+            chrome_app_version().contains("Chrome/151."),
+            "appVersion must match the UA"
+        );
+        assert!(
+            SEC_CH_UA.contains("\"Chromium\";v=\"151\""),
+            "sec-ch-ua must claim the same Chromium version"
+        );
+        assert!(
+            CHROME_BRANDS_JS.contains("Chromium\", version: \"151\""),
+            "navigator.userAgentData must agree with the header"
+        );
+    }
+
+    #[test]
+    fn the_user_agent_keeps_no_aether_signature() {
+        // The old " Aether/1.0" suffix was exactly what "unknown browser"
+        // checks keyed on; the brand list is where Aether belongs.
+        assert!(!chrome_ua().contains("Aether"));
+        assert!(SEC_CH_UA.contains("\"Aether\";v=\"151\""));
+    }
+
+    #[test]
+    fn the_identity_agrees_with_the_operating_system_it_runs_on() {
+        // A UA that names one OS while the hints and navigator name another is
+        // exactly the inconsistency a filter reads. Each layer must name the
+        // OS the binary was actually built for.
+        let (ua_platform, platform_hint, nav_platform): (&str, &str, &str) =
+            match std::env::consts::OS {
+                "windows" => ("Windows NT 10.0; Win64; x64", "\"Windows\"", "Win32"),
+                "macos" => ("Macintosh; Intel Mac OS X 10_15_7", "\"macOS\"", "MacIntel"),
+                _ => ("X11; Linux x86_64", "\"Linux\"", "Linux x86_64"),
+            };
+        assert!(
+            chrome_ua().contains(ua_platform),
+            "the UA platform fragment must be this machine's OS: {}",
+            chrome_ua()
+        );
+        assert_eq!(sec_ch_ua_platform(), platform_hint);
+        assert_eq!(navigator_platform(), nav_platform);
+    }
+
+    #[test]
+    fn sec_fetch_site_tells_origin_site_and_cross_apart() {
+        assert_eq!(
+            sec_fetch_site_for("https://example.com/watch", "https://example.com/app.js"),
+            "same-origin"
+        );
+        assert_eq!(
+            sec_fetch_site_for("https://example.com/watch", "https://cdn.example.com/app.js"),
+            "same-site"
+        );
+        assert_eq!(
+            sec_fetch_site_for("https://example.com/watch", "https://other.org/app.js"),
+            "cross-site"
+        );
+        // An IP address is its own site, never a suffix match.
+        assert_eq!(
+            sec_fetch_site_for("https://example.com/watch", "https://127.0.0.1/app.js"),
+            "cross-site"
+        );
+    }
+
+    #[test]
+    fn an_address_that_is_not_a_url_reads_as_cross_site() {
+        // about: pages and internal URLs never pretend to share an origin.
+        assert_eq!(
+            sec_fetch_site_for("https://example.com/watch", "about:newtab"),
+            "cross-site"
+        );
+    }
+}
