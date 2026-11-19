@@ -150,6 +150,14 @@ pub struct CssParser {
 
 impl CssParser {
     pub fn parse(source: &str) -> Stylesheet {
+        // Modern front-end: lightningcss parses the full CSS grammar and
+        // `css_convert` lowers it to the classic text this parser reads. If
+        // the library rejects the source entirely, fall back to the lenient
+        // hand-rolled parser so odd-but-tolerated input keeps flowing.
+        let source = match crate::css_convert::flatten_classic(source) {
+            Some(lowered) => lowered,
+            None => source.to_string(),
+        };
         let mut parser = CssParser {
             pos: 0,
             input: source.chars().collect(),
