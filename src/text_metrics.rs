@@ -60,18 +60,19 @@ pub fn font_id(size: f32, face: Face, monospace: bool) -> FontId {
 
 fn face_available(monospace: bool, face: Face) -> bool {
     let idx = face.index() + if monospace { 4 } else { 0 };
-    PROBE_DONE.with(|done| {
-        if !done.get() {
-            probe_faces();
-            done.set(true);
-        }
-    });
+    probe_faces();
     FACE_AVAILABILITY.with(|a| a.borrow()[idx])
 }
 
 /// Measures each named family once. An unregistered family yields an empty
 /// galley, which we detect and remember instead of painting invisible text.
 fn probe_faces() {
+    // Claim the probe before measuring anything: font_id() asks face_available(),
+    // and egui's font lock is not reentrant, so a nested probe would freeze the
+    // UI thread inside the first frame that needs it.
+    if PROBE_DONE.with(|done| done.replace(true)) {
+        return;
+    }
     let mut availability = [true; 8];
     let ctx = FONT_CTX.with(|c| c.borrow().clone());
     if let Some(ctx) = ctx {
@@ -162,7 +163,11 @@ pub fn space_width(size: f32, face: Face, monospace: bool) -> f32 {
 pub fn line_height(size: f32, face: Face, monospace: bool) -> f32 {
     let ctx = FONT_CTX.with(|c| c.borrow().clone());
     match ctx {
-        Some(ctx) => ctx.fonts(|fonts| fonts.row_height(&font_id(size, face, monospace))).max(size),
+        Some(ctx) => {
+            // Resolved outside the closure: font_id() may need the font lock, and egui's is not reentrant.
+            let id = font_id(size, face, monospace);
+            ctx.fonts(|fonts| fonts.row_height(&id)).max(size)
+        }
         None => size * 1.35,
     }
 }

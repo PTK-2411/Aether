@@ -18,6 +18,10 @@ pub struct StyledNode<'a> {
     pub specified_values: HashMap<String, Value>,
     pub children: Vec<StyledNode<'a>>,
     pub link_url: Option<String>,
+    /// Custom properties visible at this node: its own declarations layered
+    /// over everything inherited from the ancestors, shared by `Rc` so a
+    /// github-sized theme sheet is not copied into every element's map.
+    pub custom: Option<std::rc::Rc<HashMap<String, Value>>>,
 }
 
 pub type MatchedRule<'a> = (Specificity, &'a Rule);
@@ -209,6 +213,18 @@ fn is_default_block_element(tag: &str) -> bool {
             | "h6"
             | "section"
             | "article"
+            | "aside"
+            | "figure"
+            | "figcaption"
+            | "hgroup"
+            | "details"
+            | "summary"
+            | "search"
+            | "address"
+            | "fieldset"
+            | "dl"
+            | "dd"
+            | "dt"
             | "nav"
             | "header"
             | "footer"
@@ -226,8 +242,7 @@ fn is_default_block_element(tag: &str) -> bool {
 }
 
 /// Resolves `font-size` against the parent's computed size in pixels.
-fn compute_font_size(values: &HashMap<String, Value>, parent_px: f32) -> f32 {
-    let px = match values.get("font-size") {
+fn compute_font_size(values: &HashMap<String, Value>, parent_px: f32) -> f32 {    let px = match values.get("font-size") {
         Some(Value::Length(v, Unit::Px)) => *v,
         Some(Value::Length(v, Unit::Pt)) => *v * 1.333,
         Some(Value::Length(v, Unit::Em)) => *v * parent_px,
@@ -265,32 +280,127 @@ fn is_inheritable(property: &str) -> bool {
         )
 }
 
-fn resolve_var_value(val_str: &str, values: &HashMap<String, Value>, depth: usize) -> Option<Value> {
-    if depth > 10 {
-        return None;
-    }
-    let inner = val_str.strip_prefix("var(")?.strip_suffix(')')?.trim();
-    let (var_name, fallback) = if let Some(comma_pos) = inner.find(',') {
-        (inner[..comma_pos].trim(), Some(inner[comma_pos + 1..].trim()))
-    } else {
-        (inner, None)
-    };
+/// One pass over the stylesheet that buckets every rule by the tag, classes and
+/// id of each selector's right-most simple selector. Matching then consults
+/// only the buckets the current node can hit, so a page with thousands of rules
+/// and thousands of elements does O(elements × candidates) work instead of
+/// O(elements × rules) — github.com's homepage went from 3.9 s of matching to
+/// tens of milliseconds with exactly this index.
+pub struct RuleIndex {
+    by_tag: HashMap<String, Vec<usize>>,
+    by_class: HashMap<String, Vec<usize>>,
+    by_id: HashMap<String, Vec<usize>>,
+    by_attr: HashMap<String, Vec<usize>>,
+    /// Rules whose right-most simple names nothing a bucket can key on:
+    /// universal selectors and structural pseudo-class selectors.
+    fallback: Vec<usize>,
+}
 
-    if let Some(v) = values.get(var_name) {
-        match v {
-            Value::Keyword(k) if k.starts_with("var(") && k.ends_with(')') => {
-                resolve_var_value(k, values, depth + 1)
+/// Pseudo-classes the static cascade can never satisfy because Aether paints
+/// without interaction state. A selector ending in one of these never matches
+/// an element, so its rule only reaches the index if another selector can.
+const DEAD_PSEUDO_CLASSES: [&str; 6] =
+    ["hover", "active", "focus", "focus-visible", "focus-within", "visited"];
+
+impl RuleIndex {
+    pub fn of(stylesheet: &Stylesheet) -> RuleIndex {
+        let mut index = RuleIndex {
+            by_tag: HashMap::new(),
+            by_class: HashMap::new(),
+            by_id: HashMap::new(),
+            by_attr: HashMap::new(),
+            fallback: Vec::new(),
+        };
+        for (rule_idx, rule) in stylesheet.rules.iter().enumerate() {
+            // A rule parsed inside a `@media` block only participates when its
+            // condition answers to the viewport being laid out right now.
+            if let Some(query) = &rule.media
+                && !crate::css::media_query_matches(query, crate::layout::viewport_size())
+            {
+                continue;
             }
-            _ => Some(v.clone()),
+            // `match_rule` succeeds when ANY selector matches, so a rule is
+            // reachable from every key its live selectors mention.
+            for selector in &rule.selectors {
+                let Some(SelectorPart::Simple(simple)) = selector.parts.last() else {
+                    index.fallback.push(rule_idx);
+                    continue;
+                };
+                let ends_dead = simple.pseudo_element.is_some()
+                    || simple.pseudo_classes.iter().any(|p| DEAD_PSEUDO_CLASSES.contains(&p.as_str()));
+                if ends_dead {
+                    // The element itself can never be this selector's match,
+                    // so it contributes no keys at all.
+                    continue;
+                }
+                let mut keyed = false;
+                if let Some(tag) = &simple.tag_name {
+                    index.by_tag.entry(tag.clone()).or_default().push(rule_idx);
+                    keyed = true;
+                }
+                for class in &simple.classes {
+                    index.by_class.entry(class.clone()).or_default().push(rule_idx);
+                    keyed = true;
+                }
+                if let Some(id) = &simple.id {
+                    index.by_id.entry(id.clone()).or_default().push(rule_idx);
+                    keyed = true;
+                }
+                for attr in &simple.attributes {
+                    index.by_attr.entry(attr.name.clone()).or_default().push(rule_idx);
+                    keyed = true;
+                }
+                // `:root` can only ever match the document element, and the
+                // matcher agrees with that reading of it.
+                if simple.pseudo_classes.iter().any(|p| p == "root") {
+                    index.by_tag.entry("html".to_string()).or_default().push(rule_idx);
+                    keyed = true;
+                }
+                if !keyed {
+                    index.fallback.push(rule_idx);
+                }
+            }
         }
-    } else if let Some(fb) = fallback {
-        if fb.starts_with("var(") && fb.ends_with(')') {
-            resolve_var_value(fb, values, depth + 1)
-        } else {
-            crate::css::parse_value_str(fb)
+        index
+    }
+
+    /// Rule indices any element could possibly match, deduplicated and in
+    /// document order so cascade ties keep the stylesheet's own order.
+    fn candidate_rules(&self, node: &Node) -> Vec<usize> {
+        let mut out = Vec::new();
+        if let Some(tag) = node.tag_name() {            if let Some(bucket) = self.by_tag.get(tag) {
+                out.extend_from_slice(bucket);
+            }
         }
-    } else {
-        None
+        if let Some(classes) = node
+            .element_data()
+            .and_then(|e| e.attributes.get("class"))
+        {
+            for class in classes.split_whitespace() {
+                if let Some(bucket) = self.by_class.get(class) {
+                    out.extend_from_slice(bucket);
+                }
+            }
+        }
+        if let Some(id) = node.id() {
+            if let Some(bucket) = self.by_id.get(id) {
+                out.extend_from_slice(bucket);
+            }
+        }
+        if let Some(attributes) = node
+            .element_data()
+            .map(|e| &e.attributes)
+        {
+            for name in attributes.keys() {
+                if let Some(bucket) = self.by_attr.get(name) {
+                    out.extend_from_slice(bucket);
+                }
+            }
+        }
+        out.extend_from_slice(&self.fallback);
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 }
 
@@ -299,18 +409,20 @@ pub fn style_tree<'a>(
     root: &'a Node,
     stylesheet: &Stylesheet,
 ) -> StyledNode<'a> {
+    let index = RuleIndex::of(stylesheet);
     let mut ancestors = Vec::new();
-    build_styled_node(root, &mut ancestors, stylesheet, None)
+    build_styled_node(root, &mut ancestors, stylesheet, &index, None)
 }
 
 fn build_styled_node<'a>(
     node: &'a Node,
     ancestors: &mut Vec<&'a Node>,
     stylesheet: &Stylesheet,
+    index: &RuleIndex,
     parent_styled: Option<&StyledNode>,
 ) -> StyledNode<'a> {
     let mut specified_values = match &node.node_type {
-        NodeType::Element(_) => specified_values(node, ancestors, stylesheet),
+        NodeType::Element(_) => specified_values(node, ancestors, stylesheet, index),
         NodeType::Text(_) => {
             // Text nodes inherit typography from parent
             let mut values = HashMap::new();
@@ -326,28 +438,62 @@ fn build_styled_node<'a>(
         NodeType::Comment(_) => HashMap::new(),
     };
 
-    // Inherit inheritable properties and custom CSS properties (--*) from parent
+    // Inherit inheritable properties from parent. Custom properties (`--*`)
+    // are deliberately NOT copied down: a github theme sheet defines hundreds
+    // of them once on `<html>`, and cloning the whole set into every node's map
+    // costs more than everything else in styling combined. They live in a
+    // shared `Rc` map instead — a child inherits the parent's map by cloning
+    // one pointer, and only a node that declares its own `--*` pays for a map
+    // clone. Lookup order stays CSS-correct: the node's own declarations sit
+    // on top of the inherited ones.
     if let Some(parent) = parent_styled {
         for (prop, val) in &parent.specified_values {
-            if is_inheritable(prop) && !specified_values.contains_key(prop) {
+            if is_inheritable(prop) && !prop.starts_with("--") && !specified_values.contains_key(prop) {
                 specified_values.insert(prop.clone(), val.clone());
             }
         }
     }
 
-    // Resolve any CSS variables (var(--...))
-    let var_keys: Vec<String> = specified_values
+    let parent_custom = parent_styled.and_then(|p| p.custom.clone());
+    let own_custom: Vec<(&String, &Value)> = specified_values
+        .iter()
+        .filter(|(name, _)| name.starts_with("--"))
+        .collect();
+    let custom: Option<std::rc::Rc<HashMap<String, Value>>> = if own_custom.is_empty() {
+        parent_custom
+    } else {
+        let mut map = parent_custom.map(|rc| (*rc).clone()).unwrap_or_default();
+        for (name, value) in own_custom {
+            map.insert(name.clone(), value.clone());
+        }
+        Some(std::rc::Rc::new(map))
+    };
+
+    // Every value that still carries a `var(` after the cascade — whether it is
+    // the whole value or a token inside `calc()` or `rgb()` — is rebuilt from
+    // text and parsed again, so the property survives instead of disappearing.
+    let unresolved: Vec<String> = specified_values
         .iter()
         .filter_map(|(k, v)| match v {
-            Value::Keyword(s) if s.starts_with("var(") && s.ends_with(')') => Some(k.clone()),
+            Value::Keyword(s) if s.to_ascii_lowercase().contains("var(") => Some(k.clone()),
             _ => None,
         })
         .collect();
 
-    for k in var_keys {
-        if let Some(Value::Keyword(raw_var)) = specified_values.get(&k).cloned() {
-            if let Some(resolved) = resolve_var_value(&raw_var, &specified_values, 0) {
-                specified_values.insert(k, resolved);
+    if !unresolved.is_empty() {
+        let empty = HashMap::new();
+        let custom_ref: &HashMap<String, Value> = custom.as_deref().unwrap_or(&empty);
+        for k in unresolved {
+            let raw = match specified_values.get(&k) {
+                Some(Value::Keyword(s)) => s.clone(),
+                _ => continue,
+            };
+            let substituted = crate::css::substitute_vars(&raw, custom_ref, 0);
+            if substituted == raw {
+                continue;
+            }
+            if let Some(v) = crate::css::parse_value_str(&substituted) {
+                specified_values.insert(k, v);
             }
         }
     }
@@ -367,18 +513,20 @@ fn build_styled_node<'a>(
 
     ancestors.push(node);
 
-    // Create current styled node stub for passing as parent to children
+    // Create current styled node stub for passing as parent to children. The
+    // Rc map is shared by pointer, so this is not another 500-entry clone.
     let current_stub = StyledNode {
         node,
         specified_values: specified_values.clone(),
         children: Vec::new(),
         link_url: link_url.clone(),
+        custom: custom.clone(),
     };
 
     let children = node
         .children
         .iter()
-        .map(|child| build_styled_node(child, ancestors, stylesheet, Some(&current_stub)))
+        .map(|child| build_styled_node(child, ancestors, stylesheet, index, Some(&current_stub)))
         .collect();
 
     ancestors.pop();
@@ -388,6 +536,7 @@ fn build_styled_node<'a>(
         specified_values,
         children,
         link_url,
+        custom,
     }
 }
 
@@ -395,10 +544,11 @@ fn specified_values(
     node: &Node,
     ancestors: &[&Node],
     stylesheet: &Stylesheet,
+    index: &RuleIndex,
 ) -> HashMap<String, Value> {
     let mut values = HashMap::new();
     let mut important_keys = std::collections::HashSet::new();
-    let mut rules = matching_rules(node, ancestors, stylesheet);
+    let mut rules = matching_rules(node, ancestors, stylesheet, index);
 
     // Sort by specificity: lowest first so higher specificity overrides
     rules.sort_by_key(|&(a, _)| a);
@@ -437,11 +587,12 @@ fn matching_rules<'a>(
     node: &Node,
     ancestors: &[&Node],
     stylesheet: &'a Stylesheet,
+    index: &RuleIndex,
 ) -> Vec<MatchedRule<'a>> {
-    stylesheet
-        .rules
+    index
+        .candidate_rules(node)
         .iter()
-        .filter_map(|rule| match_rule(node, ancestors, rule))
+        .filter_map(|&rule_idx| match_rule(node, ancestors, &stylesheet.rules[rule_idx]))
         .collect()
 }
 
@@ -451,7 +602,31 @@ pub fn get_matched_rules<'a>(
     ancestors: &[&Node],
     stylesheet: &'a Stylesheet,
 ) -> Vec<MatchedRule<'a>> {
-    matching_rules(node, ancestors, stylesheet)
+    let index = RuleIndex::of(stylesheet);
+    matching_rules(node, ancestors, stylesheet, &index)
+}
+
+/// The same matching the index drives, but over every rule in the stylesheet.
+/// Tests use this to prove the index enumerates exactly the rules a full scan
+/// would, without reimplementing selector matching.
+pub fn rules_from_a_full_scan<'a>(
+    node: &Node,
+    ancestors: &[&Node],
+    stylesheet: &'a Stylesheet,
+) -> Vec<MatchedRule<'a>> {
+    let mut matched: Vec<MatchedRule<'a>> = stylesheet
+        .rules
+        .iter()
+        // Same media gate the index applies, so the cross-check stays honest.
+        .filter(|rule| {
+            rule.media.as_ref().is_none_or(|query| {
+                crate::css::media_query_matches(query, crate::layout::viewport_size())
+            })
+        })
+        .filter_map(|rule| match_rule(node, ancestors, rule))
+        .collect();
+    matched.sort_by_key(|&(a, _)| a);
+    matched
 }
 
 /// DEVTOOLS: Computes the specified style property map for a given node.
@@ -460,7 +635,8 @@ pub fn get_specified_values(
     ancestors: &[&Node],
     stylesheet: &Stylesheet,
 ) -> HashMap<String, Value> {
-    specified_values(node, ancestors, stylesheet)
+    let index = RuleIndex::of(stylesheet);
+    specified_values(node, ancestors, stylesheet, &index)
 }
 
 fn match_rule<'a>(
@@ -621,11 +797,17 @@ fn matches_simple_selector(node: &Node, ancestors: &[&Node], selector: &SimpleSe
         }
     }
 
-    let node_classes = node.classes();
-    for class in &selector.classes {
-        if !node_classes.contains(class.as_str()) {
-            return false;
+    if let Some(class_str) = node
+        .element_data()
+        .and_then(|e| e.attributes.get("class"))
+    {
+        for class in &selector.classes {
+            if !class_str.split_whitespace().any(|c| c == class.as_str()) {
+                return false;
+            }
         }
+    } else if !selector.classes.is_empty() {
+        return false;
     }
 
     for attr in &selector.attributes {

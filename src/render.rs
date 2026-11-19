@@ -201,7 +201,7 @@ fn render_box_inner(list: &mut DisplayList, layout_box: &LayoutBox, in_fixed: bo
                     text_color,
                 });
                 return;
-            } else if tag == "input" {
+            } else if tag == "input" || tag == "textarea" {
                 let rect = layout_box.dimensions.border_box();
                 let placeholder = styled_node
                     .node

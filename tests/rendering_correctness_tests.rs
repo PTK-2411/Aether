@@ -477,6 +477,30 @@ fn hidden_inputs_get_no_box_and_no_painted_field() {
     );
 }
 
+/// Modern sites build their search fields out of `<textarea>` (duckduckgo.com's
+/// homepage does exactly that), so the box must reach the paint like an input,
+/// placeholder included — not vanish as an empty inline node.
+#[test]
+fn a_textarea_is_painted_as_a_field_with_its_placeholder() {
+    let html = r#"<body><form>
+        <textarea name="q" placeholder="Search privately"></textarea>
+    </form></body>"#;
+    let root = layout_html(html, "", 800.0);
+    let items = build_display_list(&root).items;
+    let fields: Vec<(String, String)> = items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::InputBox { text, placeholder, .. } => Some((text.clone(), placeholder.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        fields,
+        vec![("".to_string(), "Search privately".to_string())],
+        "a textarea must paint as a field carrying its placeholder"
+    );
+}
+
 #[test]
 fn search_results_come_from_a_live_engine_and_the_banner_escapes_the_query() {
     use rust_browser::network::{inject_after_opening_body, organic_result_links, search_source_notice};

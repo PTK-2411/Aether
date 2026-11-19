@@ -1420,10 +1420,10 @@ impl<'a> LayoutBox<'a> {
 
                 // Buttons and inputs are replaced-element-like: one box, no inline flow inside.
                 let tag = styled.and_then(|s| s.node.tag_name()).unwrap_or("").to_string();
-                if tag == "button" || tag == "input" {
+                if tag == "button" || tag == "input" || tag == "textarea" {
                     let label = styled.map(|s| s.node.inner_text()).unwrap_or_default();
-                    let is_input = tag == "input";
-                    let content_w = if is_input {
+                    let is_control = tag == "input" || tag == "textarea";
+                    let content_w = if is_control {
                         styled
                             .and_then(|s| s.value("width"))
                             .map(|w| parse_len_value(w, max_width))
@@ -1432,7 +1432,7 @@ impl<'a> LayoutBox<'a> {
                     } else {
                         font.width(&label) + 16.0
                     };
-                    let content_h = if is_input {
+                    let content_h = if is_control {
                         styled
                             .and_then(|s| s.value("height"))
                             .map(|h| specified_height_px(h, container_content.height))
@@ -1718,9 +1718,91 @@ fn compute_grid_column_widths(spec: &str, parent_w: f32, child_count: usize, gap
     }).collect()
 }
 
+/// CSS 2.1 §10.1: an absolutely positioned box is placed against the padding
+/// box of the nearest ancestor whose `position` is not `static` — not against
+/// its immediate parent. Every layout pass hands a box its parent's rect, so
+/// the correction runs once the tree carries real document coordinates and the
+/// anchor can be carried down instead.
+pub fn resolve_absolute_containing_blocks(root: &mut LayoutBox) {
+    let viewport = viewport_size();
+    resolve_from(root, None, viewport);
+}
+
+fn position_keyword(node: &LayoutBox) -> Option<String> {
+    node.get_styled_node()
+        .and_then(|styled| styled.value("position"))
+        .and_then(|value| match value {
+            Value::Keyword(keyword) => Some(keyword.clone()),
+            _ => None,
+        })
+}
+
+fn resolve_from(node: &mut LayoutBox, anchor: Option<Rect>, viewport: (f32, f32)) {
+    let own_anchor = match position_keyword(node).as_deref() {
+        Some("fixed") => Some(Rect::new(0.0, 0.0, viewport.0, viewport.1)),
+        Some("static") | None => anchor,
+        Some(_) => Some(node.dimensions.padding_box()),
+    };
+    for child in &mut node.children {
+        if position_keyword(child).as_deref() == Some("absolute") {
+            place_absolute(child, own_anchor, viewport);
+        }
+        resolve_from(child, own_anchor, viewport);
+    }
+}
+
+fn place_absolute(child: &mut LayoutBox, anchor: Option<Rect>, viewport: (f32, f32)) {
+    let Some(styled) = child.get_styled_node() else {
+        return;
+    };
+    let containing = anchor.unwrap_or(Rect::new(0.0, 0.0, viewport.0, viewport.1));
+    let parent_w = containing.width.max(0.0);
+    let parent_h = if containing.height > 0.0 {
+        containing.height
+    } else {
+        viewport.1
+    };
+
+    let offset = |name: &str| -> Option<f32> {
+        styled.value(name).map(|value| parse_len_value(value, parent_w))
+    };
+    let vertical = |name: &str| -> Option<f32> {
+        styled.value(name).map(|value| parse_len_value(value, parent_h))
+    };
+
+    let old_x = child.dimensions.content.x;
+    let old_y = child.dimensions.content.y;
+
+    if let Some(top) = vertical("top") {
+        child.dimensions.content.y = containing.y + top;
+    } else if let Some(bottom) = vertical("bottom") {
+        child.dimensions.content.y = containing.y + parent_h - bottom
+            - child.dimensions.content.height
+            - child.dimensions.padding.bottom
+            - child.dimensions.border.bottom
+            - child.dimensions.margin.bottom;
+    }
+    if let Some(left) = offset("left") {
+        child.dimensions.content.x = containing.x + left;
+    } else if let Some(right) = offset("right") {
+        child.dimensions.content.x = containing.x + parent_w - right
+            - child.dimensions.content.width
+            - child.dimensions.padding.right
+            - child.dimensions.border.right
+            - child.dimensions.margin.right;
+    }
+
+    let dx = child.dimensions.content.x - old_x;
+    let dy = child.dimensions.content.y - old_y;
+    if dx != 0.0 || dy != 0.0 {
+        for descendant in &mut child.children {
+            descendant.translate(dx, dy);
+        }
+    }
+}
+
 /// Builds a tree of LayoutBoxes from the StyledNode tree.
-pub fn build_layout_tree<'a>(root: &'a StyledNode<'a>) -> Option<LayoutBox<'a>> {
-    if root.display() == Display::None {
+pub fn build_layout_tree<'a>(root: &'a StyledNode<'a>) -> Option<LayoutBox<'a>> {    if root.display() == Display::None {
         return None;
     }
 
@@ -1861,6 +1943,7 @@ pub fn query_node_dimensions(
             margin: EdgeSizes::default(),
         };
         layout_box.layout(containing_block);
+        resolve_absolute_containing_blocks(&mut layout_box);
         return find_layout_box_for_node(&layout_box, target).map(|b| b.dimensions);
     }
     None

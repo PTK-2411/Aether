@@ -69,7 +69,12 @@ p {
     line-height: 1.5;
 }
 
-div, section, article, nav, header, footer, main, form {
+/* The HTML specification gives these elements a block box. Missing one of them
+   is not a small typo: an `<aside>` or `<figure>` that stays inline drops its
+   own width, so the sidebar or image collapses into the text next to it. */
+div, section, article, aside, nav, header, footer, main, form,
+figure, figcaption, hgroup, details, summary, search, address, fieldset,
+dl, dd, dt {
     display: block;
 }
 
