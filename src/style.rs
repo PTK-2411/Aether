@@ -248,6 +248,18 @@ fn compute_font_size(values: &HashMap<String, Value>, parent_px: f32) -> f32 {  
         Some(Value::Length(v, Unit::Em)) => *v * parent_px,
         Some(Value::Length(v, Unit::Rem)) => *v * 16.0,
         Some(Value::Length(v, Unit::Percent)) => parent_px * (*v / 100.0),
+        Some(Value::Keyword(k)) if crate::css::is_math_function(k) => {
+            // Responsive type: `clamp(2rem, 5vw, 4rem)` and friends. Percentages
+            // and `em` resolve against the parent's font size here, not against
+            // the containing block width layout uses elsewhere.
+            crate::css::eval_math_len(k, |token| match crate::css::parse_value_str(token)? {
+                Value::Length(v, Unit::Em) => Some(v * parent_px),
+                Value::Length(v, Unit::Rem) => Some(v * 16.0),
+                Value::Length(v, Unit::Percent) => Some(parent_px * (v / 100.0)),
+                other => Some(crate::layout::parse_len_value(&other, parent_px)),
+            })
+            .unwrap_or(parent_px)
+        }
         Some(Value::Keyword(k)) => match k.as_str() {
             "xx-small" => 9.0,
             "x-small" => 10.0,

@@ -1118,6 +1118,226 @@ fn parse_length(s: &str) -> Option<Value> {
     num_str.trim().parse::<f32>().ok().map(|num| Value::Length(num, unit))
 }
 
+/// True when a value is one of the CSS math functions. Real stylesheets size
+/// almost everything responsive text and spacing with `clamp()`, `min()` or
+/// `max()`, so a value left as a bare keyword silently drops the declaration.
+pub fn is_math_function(text: &str) -> bool {
+    let t = text.trim_start().to_ascii_lowercase();
+    t.starts_with("calc(") || t.starts_with("min(") || t.starts_with("max(") || t.starts_with("clamp(")
+}
+
+/// Splits a math function's argument list on top-level commas.
+fn split_math_args(s: &str) -> Vec<&str> {
+    let mut args = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                args.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    args.push(&s[start..]);
+    args
+}
+
+/// Evaluates `calc()`, `min()`, `max()` and `clamp()` into a single number.
+///
+/// `atom` resolves one plain token (`2rem`, `50%`, `12`) to pixels with the
+/// caller's unit rules — percentages and `em` mean different things for a font
+/// size than for a padding — and is never called for a nested function.
+pub fn eval_math_len<F>(text: &str, atom: F) -> Option<f32>
+where
+    F: Fn(&str) -> Option<f32> + Copy,
+{
+    let t = text.trim();
+    let open = t.find('(')?;
+    if !t.ends_with(')') || open + 1 > t.len() - 1 {
+        return None;
+    }
+    math_function(&t[..open], &t[open + 1..t.len() - 1], atom)
+}
+
+fn math_function<F>(name: &str, inner: &str, atom: F) -> Option<f32>
+where
+    F: Fn(&str) -> Option<f32> + Copy,
+{
+    match name.trim().to_ascii_lowercase().as_str() {
+        "calc" => math_value(inner, atom),
+        "min" | "max" => {
+            let mut iter = split_math_args(inner).into_iter();
+            let mut best = math_value(iter.next()?, atom)?;
+            for arg in iter {
+                let v = math_value(arg, atom)?;
+                best = if name.eq_ignore_ascii_case("min") { best.min(v) } else { best.max(v) };
+            }
+            Some(best)
+        }
+        "clamp" => {
+            let args = split_math_args(inner);
+            if args.len() != 3 {
+                return None;
+            }
+            let lo = math_value(args[0], atom)?;
+            let val = math_value(args[1], atom)?;
+            let hi = math_value(args[2], atom)?;
+            Some(lo.max(val.min(hi)))
+        }
+        _ => None,
+    }
+}
+
+/// One complete argument: a nested function, a compound expression such as
+/// `100vh - 72px`, or a single length token.
+fn math_value<F>(text: &str, atom: F) -> Option<f32>
+where
+    F: Fn(&str) -> Option<f32> + Copy,
+{
+    let s = text.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    let v = math_sum(s, &mut i, atom)?;
+    math_skip_ws(s, &mut i);
+    if i < s.len() {
+        return None;
+    }
+    Some(v)
+}
+
+fn math_skip_ws(s: &str, i: &mut usize) {
+    let bytes = s.as_bytes();
+    while *i < bytes.len() && (bytes[*i] as char).is_ascii_whitespace() {
+        *i += 1;
+    }
+}
+
+fn math_sum<F>(s: &str, i: &mut usize, atom: F) -> Option<f32>
+where
+    F: Fn(&str) -> Option<f32> + Copy,
+{
+    let mut value = math_product(s, i, atom)?;
+    loop {
+        math_skip_ws(s, i);
+        match s.as_bytes().get(*i).copied() {
+            Some(b'+') => {
+                *i += 1;
+                value += math_product(s, i, atom)?;
+            }
+            Some(b'-') => {
+                *i += 1;
+                value -= math_product(s, i, atom)?;
+            }
+            _ => return Some(value),
+        }
+    }
+}
+
+fn math_product<F>(s: &str, i: &mut usize, atom: F) -> Option<f32>
+where
+    F: Fn(&str) -> Option<f32> + Copy,
+{
+    let mut value = math_unary(s, i, atom)?;
+    loop {
+        math_skip_ws(s, i);
+        match s.as_bytes().get(*i).copied() {
+            Some(b'*') => {
+                *i += 1;
+                value *= math_unary(s, i, atom)?;
+            }
+            Some(b'/') => {
+                *i += 1;
+                let rhs = math_unary(s, i, atom)?;
+                if rhs != 0.0 {
+                    value /= rhs;
+                }
+            }
+            _ => return Some(value),
+        }
+    }
+}
+
+fn math_unary<F>(s: &str, i: &mut usize, atom: F) -> Option<f32>
+where
+    F: Fn(&str) -> Option<f32> + Copy,
+{
+    math_skip_ws(s, i);
+    if s.as_bytes().get(*i) == Some(&b'-') {
+        *i += 1;
+        return math_unary(s, i, atom).map(|v| -v);
+    }
+    if s.as_bytes().get(*i) == Some(&b'+') {
+        *i += 1;
+        return math_unary(s, i, atom);
+    }
+    math_primary(s, i, atom)
+}
+
+fn math_primary<F>(s: &str, i: &mut usize, atom: F) -> Option<f32>
+where
+    F: Fn(&str) -> Option<f32> + Copy,
+{
+    math_skip_ws(s, i);
+    if s.as_bytes().get(*i) == Some(&b'(') {
+        *i += 1;
+        let value = math_sum(s, i, atom)?;
+        math_skip_ws(s, i);
+        if s.as_bytes().get(*i) != Some(&b')') {
+            return None;
+        }
+        *i += 1;
+        return Some(value);
+    }
+
+    let start = *i;
+    let bytes = s.as_bytes();
+    while *i < bytes.len() {
+        let c = bytes[*i] as char;
+        if c.is_ascii_alphanumeric() || c == '.' || c == '%' {
+            *i += 1;
+        } else {
+            break;
+        }
+    }
+    if *i < bytes.len() && bytes[*i] == b'(' {
+        // A nested function keeps its own name and argument list.
+        let name = s[start..*i].to_string();
+        *i += 1;
+        let inner_start = *i;
+        let mut depth = 1usize;
+        while *i < bytes.len() {
+            match bytes[*i] {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            *i += 1;
+        }
+        if *i >= bytes.len() {
+            return None;
+        }
+        let inner = s[inner_start..*i].to_string();
+        *i += 1;
+        return math_function(&name, &inner, atom);
+    }
+
+    if *i == start {
+        return None;
+    }
+    atom(&s[start..*i])
+}
+
 pub fn parse_color(s: &str) -> Option<CssColor> {
     let s = s.trim();
     if s.starts_with('#') {
